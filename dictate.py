@@ -37,11 +37,22 @@ def tell(**d):
 
 
 def transcribe(audio):
-    # condition_on_previous_text=False: otherwise a 30 s window that falls into a loop ("the T0, the T0, ...") primes
-    # the next with it and the rest of a long take is lost. ponytail: VOCAB then only guides the first 30 s; Argo's tidy
-    # fixes those words after; transcribe in 30 s chunks each with the prompt if long takes misspell them
-    return mlx_whisper.transcribe(audio, path_or_hf_repo=MODEL, initial_prompt=VOCAB,
-                                  condition_on_previous_text=False)["text"].strip()
+    """Whisper on chunks of at most 30 s (one window each), cut at the quietest 0.1 s of each chunk's last 5 s.
+    Each chunk gets VOCAB as its prompt and nothing from the chunk before: letting Whisper carry text between windows
+    meant one window that fell into a loop ("the T0, the T0, ...") primed the next and lost the rest of a long take,
+    and turning that off in Whisper drops the prompt after the first window."""
+    if isinstance(audio, str):
+        audio = mlx_whisper.audio.load_audio(audio)
+    n, f, pieces = 30 * RATE, RATE // 10, []
+    while len(audio) > n:
+        tail = audio[n - 5 * RATE:n]
+        cut = n - 5 * RATE + int((tail.reshape(-1, f) ** 2).mean(axis=1).argmin()) * f + f // 2
+        pieces.append(audio[:cut])
+        audio = audio[cut:]
+    pieces.append(audio)
+    texts = (mlx_whisper.transcribe(p, path_or_hf_repo=MODEL, initial_prompt=VOCAB,
+                                    condition_on_previous_text=False)["text"].strip() for p in pieces)
+    return " ".join(t for t in texts if t)
 
 
 def paste(text):
