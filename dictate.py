@@ -37,7 +37,11 @@ def tell(**d):
 
 
 def transcribe(audio):
-    return mlx_whisper.transcribe(audio, path_or_hf_repo=MODEL, initial_prompt=VOCAB)["text"].strip()
+    # condition_on_previous_text=False: otherwise a 30 s window that falls into a loop ("the T0, the T0, ...") primes
+    # the next with it and the rest of a long take is lost. ponytail: VOCAB then only guides the first 30 s; Argo's tidy
+    # fixes those words after; transcribe in 30 s chunks each with the prompt if long takes misspell them
+    return mlx_whisper.transcribe(audio, path_or_hf_repo=MODEL, initial_prompt=VOCAB,
+                                  condition_on_previous_text=False)["text"].strip()
 
 
 def paste(text):
