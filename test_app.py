@@ -501,6 +501,17 @@ app.gateway_switch(True)
 assert app.gateway_login("gw") + " && exit ||" in scripts[0] and app.gateway_seen[0] == 0, scripts  # pill updates next poll
 app.gateway_switch(False)
 assert calls[-2:] == [["pkill", "-f", app.gateway_login("gw")], ["ssh", "-O", "exit", "gw"]], calls
+# background ssh (remote_scan, tunnel) skips a host that jumps through the gateway while it's not logged in
+route = {}
+app.subprocess.run = lambda cmd, **kw: type("R", (), {"returncode": 1, "stdout": route.get(cmd[-1], "")})()
+route.update(a="user x\nproxyjump gw\n", b="proxyjump me@gw:22\n", c="proxyjump other,gw\n", d="proxyjump gwx\n", e="")
+for t, skip in (("a", True), ("b", True), ("c", True), ("d", False), ("e", False)):
+    app.gateway_seen = (0.0, "off")
+    assert app.gateway_needed(t) is skip, t
+app.gateway_seen = (app.time.time(), "on")
+assert not app.gateway_needed("a")  # logged in: go through it
+app.config = lambda: {}
+assert not app.gateway_needed("a")  # no gateway set: unchanged
 app.config = real_config
 app.subprocess.run, app.osa = real_run, real_osa
 # Argo's address comes from Settings: no address (or not http/https) = off, whatever the username

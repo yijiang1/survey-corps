@@ -914,7 +914,9 @@ print(json.dumps(out))
 def remote_scan(target):
     """Reads an SSH host's recent Claude Code transcripts with transcript_info() run there, so its sessions show
     even when no hook has reported since this server started (or since they started, if before the hooks).
-    Keeps the last result when the host is unreachable: those rows just age."""
+    Keeps the last result when the host is unreachable (or waits on the gateway login): those rows just age."""
+    if gateway_needed(target):
+        return
     try:
         r = subprocess.run(["ssh", "-x", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", target, "python3 -"],
                            input=REMOTE_SCAN, capture_output=True, text=True, timeout=60)
@@ -1087,6 +1089,9 @@ def tunnel(target):
     machine can't reach this server, as they could a forwarded TCP port. Retries each minute (off VPN, asleep)."""
     ssh = ["ssh", "-x", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
     while True:
+        if gateway_needed(target):  # off VPN and not logged in: try again next minute
+            time.sleep(60)
+            continue
         # sshd leaves the socket behind on disconnect, and a stale one blocks the next forward
         r = subprocess.run(ssh + [target, 'rm -f /tmp/survey-corps-"$USER".sock; echo "$USER"'],
                            capture_output=True, text=True)
@@ -1122,6 +1127,17 @@ def gateway_state():
         waiting = subprocess.run(["pgrep", "-f", gateway_login(g)], capture_output=True).returncode == 0
         gateway_seen = (time.time(), "on" if up else "connecting" if waiting else "off")
     return gateway_seen[1] if g else "off"
+
+
+def gateway_needed(target):
+    """True when target's ~/.ssh/config route (Match exec included, e.g. "off VPN") jumps through the Settings gateway
+    and no gateway login is up. Background ssh must then skip: BatchMode isn't passed on to the jump's own ssh, so
+    each try fails a password/2FA login on the gateway (empty answers), enough of them to risk a lockout."""
+    g = gateway()
+    if not g or gateway_state() == "on":
+        return False
+    cfg = subprocess.run(["ssh", "-G", target], capture_output=True, text=True, timeout=30).stdout
+    return bool(re.search(rf"^proxyjump (\S+,)?([^\s,@]+@)?{re.escape(g)}(:\d+)?(,|$)", cfg, re.M | re.I))
 
 
 def gateway_switch(on):
