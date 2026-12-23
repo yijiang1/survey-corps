@@ -1872,8 +1872,8 @@ def save_feed(f):
 BROWSER = {"User-Agent": "Mozilla/5.0", "Accept-Language": "en", "Cookie": "CONSENT=YES+1"}  # pages that serve bots a stub or a consent wall
 
 
-def fetch(url, headers=None):
-    req = urllib.request.Request(url, headers={"User-Agent": "survey-corps", **(headers or {})})
+def fetch(url, headers=None, data=None):  # data (bytes): POST it
+    req = urllib.request.Request(url, data, headers={"User-Agent": "survey-corps", **(headers or {})})
     with urllib.request.urlopen(req, timeout=30) as r:
         return r.read()
 
@@ -2230,7 +2230,7 @@ def scout_loop():
 
 # ---- Library: local projects, files, docs and links. Type (stored as "group") is what an item is, set automatically;
 # labels are what it's about, shared with tasks and Scout. Argo writes a summary and suggests labels ----
-LIB = DATA / "library.json"  # {"v": 2, "groups": [type names], "labels": {name: hue}, "items": [...]}
+LIB = DATA / "library.json"  # {"v": 2, "groups": [type names], "labels": {name: hue}, "items": [...], "repos": {"owner/name": {"labels"}}}
 TYPES = ["Folders", "Papers", "Docs", "Slides", "Data", "Code", "Images", "Videos", "Websites", "Other"]
 EXT_TYPE = {e: t for t, es in {
     "Docs": "doc docx rtf rtfd odt pages txt md markdown rst tex bib",
@@ -2557,7 +2557,12 @@ def lib_meta(lib, d):
         hue = lib["labels"].pop(name, None)
         if new:
             lib["labels"][new] = lib["labels"].get(new, hue)
-        relabel(lib["items"], name, new)
+        relabel([*lib["items"], *lib.get("repos", {}).values()], name, new)
+    elif op == "label_repo" and re.fullmatch(r"[\w.-]+/[\w.-]+", name):  # GitHub view: {"name": "owner/name", "labels": [...]}
+        labels = sorted({" ".join(str(l).split())[:40] for l in d.get("labels") or []} - {""})
+        lib.setdefault("repos", {})[name] = {"labels": labels}
+        if not labels:
+            del lib["repos"][name]
     elif op == "color_label" and name:
         lib["labels"][name] = max(0, min(359, int(d.get("hue") or 0)))
 
@@ -2577,7 +2582,7 @@ def all_labels():
         out |= {l for x in load_feed()["items"] for l in x.get("labels", [])}
     with lib_lock:
         lib = load_lib()
-    return sorted(out | set(lib["labels"]) | {l for x in lib["items"] for l in x["labels"]})
+    return sorted(out | set(lib["labels"]) | {l for x in [*lib["items"], *lib.get("repos", {}).values()] for l in x["labels"]})
 
 
 KIND = {"arXiv": "paper", "YouTube": "video", "GitHub": "repo"}
@@ -2597,6 +2602,72 @@ def corpus():
                                                 t["done"] and "done"])),
                 "text": f"{t['body']}\n{t['note']}", "labels": t.get("labels", []), "id": t["id"], "eml": bool(t.get("eml"))}
                for t in todos])
+
+
+# ---- the Library's GitHub view: every repo you own or work on, with its open PRs and issues ----
+GH_QUERY = """query($after:String){viewer{login repositories(first:50,after:$after,orderBy:{field:PUSHED_AT,direction:DESC},
+  affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){
+  pageInfo{hasNextPage endCursor}
+  nodes{name url description isPrivate isFork isArchived stargazerCount pushedAt owner{login} primaryLanguage{name color}
+    pullRequests(states:OPEN,first:3,orderBy:{field:UPDATED_AT,direction:DESC}){totalCount
+      nodes{number title url updatedAt isDraft author{login} commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}
+    issues(states:OPEN,first:3,orderBy:{field:UPDATED_AT,direction:DESC}){totalCount nodes{number title url updatedAt author{login}}}}}}}"""
+gh_lock, gh_cache = threading.Lock(), {}  # last good answer: {"at", "me", "repos"}
+
+
+def gh_token():
+    """The gh CLI's login (it sees private repos), else the token from Settings. Never leaves the server."""
+    # opened from the Dock, the app gets a bare PATH
+    path = os.pathsep.join([os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin", *(str(Path.home() / d) for d in ("bin", ".local/bin"))])
+    exe = shutil.which("gh", path=path)
+    if exe:
+        r = subprocess.run([exe, "auth", "token", "--hostname", "github.com"], capture_output=True, text=True, timeout=15)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    return config().get("github_token", "")
+
+
+def gh_repo(r):
+    def entry(x):
+        last = ((x.get("commits") or {}).get("nodes") or [{}])[0]
+        return {"n": x["number"], "title": x["title"], "url": x["url"], "at": x["updatedAt"], "draft": x.get("isDraft", False),
+                "by": (x["author"] or {}).get("login", "ghost"),  # null: the account was deleted
+                "ci": ((last.get("commit") or {}).get("statusCheckRollup") or {}).get("state", "")}
+    lang = r["primaryLanguage"] or {}
+    return {"name": r["name"], "owner": r["owner"]["login"], "url": r["url"], "text": r["description"] or "", "private": r["isPrivate"],
+            "fork": r["isFork"], "archived": r["isArchived"], "stars": r["stargazerCount"], "pushed": r["pushedAt"] or "",
+            "lang": lang.get("name", ""), "color": lang.get("color") or "",
+            "prs": {"n": r["pullRequests"]["totalCount"], "top": [entry(x) for x in r["pullRequests"]["nodes"] if x]},
+            "issues": {"n": r["issues"]["totalCount"], "top": [entry(x) for x in r["issues"]["nodes"] if x]}}
+
+
+def github(fresh=False):
+    """Your repos, asked again after 2 minutes. Raises ValueError with something to show."""
+    with gh_lock:
+        if gh_cache and not fresh and time.time() - gh_cache["at"] < 120:
+            return gh_cache
+        token = gh_token()
+        if not token:
+            raise ValueError("Not signed in to GitHub. Run “gh auth login” in Terminal, or add a GitHub token in Settings → Library & Scout.")
+        repos, after = [], None
+        while True:
+            try:
+                d = json.loads(fetch("https://api.github.com/graphql", {"Authorization": "Bearer " + token},
+                                     json.dumps({"query": GH_QUERY, "variables": {"after": after}}).encode()))
+            except Exception as e:
+                expired = isinstance(e, urllib.error.HTTPError) and e.code == 401
+                raise ValueError("GitHub rejected the login. Run “gh auth login” in Terminal." if expired
+                                 else f"Couldn't reach GitHub ({short_error(e)}).")
+            v = (d.get("data") or {}).get("viewer")
+            if not v:
+                raise ValueError("GitHub: " + str((d.get("errors") or [{}])[0].get("message", "no answer"))[:200])
+            repos += [gh_repo(r) for r in v["repositories"]["nodes"] if r]  # null: an org that wants SSO first
+            page = v["repositories"]["pageInfo"]
+            if not page["hasNextPage"]:
+                break
+            after = page["endCursor"]
+        gh_cache.update(at=time.time(), me=v["login"], repos=repos)
+        return gh_cache
 
 
 HOME = Path.home()
@@ -2777,6 +2848,11 @@ class H(BaseHTTPRequestHandler):
                 x["missing"] = not x.get("src") and not Path(x["path"]).exists()
             lib["editor"] = config().get("library_editor", "Visual Studio Code")
             self.reply(200, json.dumps(lib).encode())
+        elif self.path in ("/api/github", "/api/github?fresh"):
+            try:
+                self.reply(200, json.dumps(github(self.path.endswith("fresh"))).encode())
+            except (ValueError, subprocess.SubprocessError) as e:
+                self.reply(502, json.dumps({"error": str(e)}).encode())
         elif self.path == "/api/labels":  # the shared vocabulary + colours picked in the Library
             with lib_lock:
                 hues = {k: v for k, v in load_lib()["labels"].items() if v is not None}
@@ -4004,7 +4080,7 @@ nav button.on{background:var(--card);box-shadow:0 1px 2px #0003;font-weight:500}
 <div class=group>
   <div class=r><label for=library_editor>Editor app<small>Opens Library files and folders</small></label><input id=library_editor spellcheck=false placeholder="Visual Studio Code"></div>
   <div class=r><label for=aps_author>Your name<small>"PSC Author" on the APS clearance form</small></label><input id=aps_author spellcheck=false></div>
-  <div class=r><label for=github_token>GitHub token<small id=ghs>Optional, raises Scout's GitHub rate limit</small></label><input id=github_token type=password autocomplete=off></div>
+  <div class=r><label for=github_token>GitHub token<small id=ghs>Optional: raises Scout's GitHub rate limit, and signs in the Library's GitHub view if you don't use the gh CLI</small></label><input id=github_token type=password autocomplete=off></div>
 </div>
 <div class=foot><span>Scout's interests are set in the Scout window.</span></div>
 </section>
@@ -4028,7 +4104,7 @@ async function load(){
   const c=await (await fetch('/api/settings')).json();
   for(const k in c){const e=$(k);if(e&&e.type!=='password'&&document.activeElement!==e)e.value=c[k]}
   $('github_token').placeholder=c.github_token_set?'Saved (type to replace)':'';
-  $('ghs').innerHTML=c.github_token_set?'Saved. <a href=# id=rm>Remove</a>':"Optional, raises Scout's GitHub rate limit";
+  $('ghs').innerHTML=c.github_token_set?'Saved. <a href=# id=rm>Remove</a>':"Optional: raises Scout's GitHub rate limit, and signs in the Library's GitHub view if you don't use the gh CLI";
   if($('rm'))$('rm').onclick=e=>{e.preventDefault();save({clear_github_token:true})};
 }
 let pending=Promise.resolve();
@@ -4586,6 +4662,21 @@ main h3{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(-
 .legend .ln{width:16px;height:0;border-radius:0;border-top:2px solid var(--accent);background:none;vertical-align:3px}
 .legend .ll{width:16px;height:0;border-radius:0;border-top:1px solid var(--muted);background:none;vertical-align:3px}
 .seg[hidden]{display:none}
+#ghbox{margin-top:8px}#ghbox[hidden]{display:none}#ghgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:10px}
+.gh{position:relative;display:flex;flex-direction:column;gap:6px;min-width:0;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.gha{position:absolute;top:8px;right:8px;z-index:1;display:flex}.gh:has(.gha)>div:nth-child(2){padding-right:56px}.gha .icon{opacity:0}
+.gh:hover .gha .icon,.gha .icon:focus-visible,.gha .icon.on{opacity:1}.gha .icon.on{color:var(--accent)}.gha .icon.on svg{fill:currentColor}
+.ghm .chip,.ghm .addl{position:relative;z-index:1}.ghm{align-items:center}.gh:hover .addl{opacity:1;width:58px}.gh .addl:focus{opacity:1;width:180px;color:var(--text)}
+.gh:hover{border-color:var(--accent)}.gh.archived{opacity:.6}
+.gh a{color:inherit;text-decoration:none}.gh a:focus-visible{outline:2px solid var(--accent);border-radius:4px}
+.gh .name{font-weight:600;font-size:14.5px;overflow-wrap:anywhere}.gh .name::after{content:"";position:absolute;inset:0}  /* the whole card is this link */
+.gh .own{color:var(--muted);font-weight:400}.gh .desc{color:var(--muted);font-size:12.5px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.ghm{display:flex;flex-wrap:wrap;gap:2px 12px;color:var(--muted);font-size:12px}.ghm i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:4px;vertical-align:-1px}
+.tag{border:1px solid var(--line);border-radius:9px;padding:0 7px;margin-left:6px;font-size:11px;font-weight:400;color:var(--muted)}
+.ghs{border-top:1px solid var(--line);padding-top:6px;font-size:12.5px}.ghs>a,.ghr{position:relative;z-index:1}  /* above the card's link */
+.ghs>a:not(.ghr){color:var(--muted);font-size:12px;font-weight:600}.gh .ghs>a:hover,.gh .ghr:hover span{color:var(--accent);text-decoration:underline}
+.ghr{display:flex;gap:6px;align-items:baseline;padding:2px 0}.ghr span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ghr small{flex:none;color:var(--muted);font-size:11.5px}.ci{flex:none;font-size:11px;color:var(--muted)}.ci.SUCCESS{color:#34a853}.ci.FAILURE,.ci.ERROR{color:var(--red)}
 .ktools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}.ktools .seg button{padding:5px 10px}
 #k_col{display:flex;gap:5px}#k_col button{width:22px;height:22px;border-radius:50%;border:2px solid var(--card);box-shadow:0 0 0 1px var(--line);cursor:pointer;padding:0}
 #k_col button.on{box-shadow:0 0 0 2px var(--accent)}
@@ -4610,6 +4701,7 @@ body.solo #kwrap{flex:1;min-height:0}body.solo #kc{width:100%;height:100%;max-he
 </header>
 <datalist id=labels></datalist><datalist id=refs></datalist>
 <div class=wrap><aside id=nav></aside><main><div id=ans hidden></div><div id=focusbar hidden></div><div id=list></div>
+  <div id=ghbox hidden><div id=ghgrid></div></div>
   <div id=mapbox hidden><canvas id=mapc></canvas><div id=tip hidden></div>
     <div class=legend><span><i style="width:13px;height:13px;vertical-align:-3px"></i>Label</span><span><i></i>Item (coloured by kind)</span>
       <span><i class=ll></i>has the label</span><span><i class=ln></i>Related</span>
@@ -4667,7 +4759,8 @@ async function api(p,b){
   await load();return r;
 }
 const meta=b=>api('/api/library/meta',b);
-const allLabels=()=>[...new Set([...Object.keys(lib.labels),...lib.items.flatMap(x=>x.labels),...others.flatMap(x=>x.labels)])].sort((a,b)=>a.localeCompare(b));
+const repoLabels=()=>Object.values(lib.repos||{}).flatMap(x=>x.labels);  // set in the GitHub view
+const allLabels=()=>[...new Set([...Object.keys(lib.labels),...lib.items.flatMap(x=>x.labels),...others.flatMap(x=>x.labels),...repoLabels()])].sort((a,b)=>a.localeCompare(b));
 const KIND={arXiv:'paper',YouTube:'video',GitHub:'repo',Link:'link'};
 const refOf=x=>x.ref||'lib:'+x.id;
 const extOf=x=>x.folder||x.src?'':(x.name.match(/\.(\w{1,5})$/)||['',''])[1].toUpperCase(),kindOf=x=>x.src&&(KIND[x.src]||'link');
@@ -4742,6 +4835,7 @@ function section(out,name,btns){  // a collapsible sidebar section; a folded one
   out.push(h,...btns.filter(b=>!fold[name]||b.classList.contains('on')));
 }
 function renderNav(){
+  if(view==='gh')return ghNav();
   const it=lib.items,out=[navBtn('all','All items',it.length)];
   const scope=[...it,...sel.startsWith('l:')?others:sel.startsWith('r:')?tasks:[]].filter(inScope),tn=t=>scope.filter(x=>typeOf(x)===t).length;
   section(out,'Types',[...lib.groups,'Emails','Tasks','No type'].filter(t=>tn(t)||t===ty).map(t=>navBtn('t:'+t,t,tn(t)||'')));
@@ -4840,8 +4934,10 @@ function render(){
   renderNav();
   labels.replaceChildren(...allLabels().map(l=>new Option(l)));
   sorts.replaceChildren(...Object.entries(SORTS).map(([k,v])=>{const b=el('button',k===sort?'on':'',v);b.onclick=()=>{sort=k;localStorage.libsort=k;render()};return b}));
-  views.replaceChildren(...[['list','List'],['map','Map']].map(([k,v])=>{const b=el('button',k===view?'on':'',v);
-    b.title=k==='map'?'How your items, tasks and emails connect, through labels and Related links':'';b.onclick=()=>{view=k;localStorage.libview=k;render()};return b}));
+  views.replaceChildren(...[['list','List'],['map','Map'],['gh','GitHub']].map(([k,v])=>{const b=el('button',k===view?'on':'',v);
+    b.title=k==='map'?'How your items, tasks and emails connect, through labels and Related links':k==='gh'?'Your GitHub repos, with their open pull requests and issues':'';b.onclick=()=>{view=k;localStorage.libview=k;render()};return b}));
+  ghbox.hidden=view!=='gh';q.placeholder=view==='gh'?'Filter repos, pull requests and issues  ( / )':QPH;
+  if(view==='gh'){drawGh();if(mdlg.open&&!mdlg.contains(document.activeElement))drawManage();return}
   refs.replaceChildren(...[...byRef.values()].map(y=>new Option(titleOf(y))));
   sorts.hidden=view==='map';
   const qv=q.value.trim(),words=qv.endsWith('?')||(!ans.hidden&&wordy(qv))?[]:qv.toLowerCase().split(/\s+/).filter(Boolean);
@@ -4861,6 +4957,86 @@ function render(){
   stats.textContent=`${lib.items.length} item${lib.items.length===1?'':'s'}`+(shown.length+more.length!==lib.items.length?` · ${shown.length+more.length} shown`:'');
   if(mdlg.open&&!mdlg.contains(document.activeElement))drawManage();
 }
+// ---- GitHub: your repos with their open PRs and issues; a card opens its GitHub page ----
+const QPH=q.placeholder,GSORTS={pushed:'Recent',name:'Name',open:'Most open'};
+let gh=(()=>{try{return JSON.parse(localStorage.ghlast||'null')}catch{return null}})(),ghAsked=false,ghErr='',ghBusy=false,ghOwner=localStorage.ghowner??null,ghOpen=!!localStorage.ghopen,ghSort=localStorage.ghsort||'pushed';  // ghOwner: null = you, '' = everyone
+// gh: the last answer, kept in localStorage so the view opens at once: asking GitHub about 150 repos takes 10-15 s
+// "owner/name" of the repos you pinned (first in every sort) and hid (only under Hidden); ghSet: which of the two the sidebar shows, '' = neither
+const ghKeep=k=>{try{return new Set(JSON.parse(localStorage[k]||'[]'))}catch{return new Set()}},ghPin=ghKeep('ghpin'),ghHide=ghKeep('ghhide'),ghId=r=>r.owner+'/'+r.name;
+const ghLab=ghKeep('ghlab'),ghLabels=r=>lib.repos?.[ghId(r)]?.labels||[],ghHas=r=>[...ghLab].every(l=>ghLabels(r).includes(l));  // labels clicked in the sidebar: a repo must have all
+const ghPickLabel=l=>{ghLab.delete(l)||ghLab.add(l);localStorage.ghlab=JSON.stringify([...ghLab])};
+let ghSet=localStorage.ghset||'';
+function ghToggle(set,r){const k=ghId(r),on=!set.has(k);ghPin.delete(k);ghHide.delete(k);if(on)set.add(k);  // pinned or hidden, never both
+  localStorage.ghpin=JSON.stringify([...ghPin]);localStorage.ghhide=JSON.stringify([...ghHide]);
+  if(on&&set===ghHide)toast(`Hid ${r.name}. Bring it back from Hidden in the sidebar`);render()}
+const ghIn=r=>ghSet==='hidden'?ghHide.has(ghId(r)):!ghHide.has(ghId(r))&&(ghSet!=='pinned'||ghPin.has(ghId(r)));
+const ghWho=()=>ghSet?'':ghOwner??gh?.me??'',ghN=r=>r.prs.n+r.issues.n;
+const ago=t=>{const m=(Date.now()-Date.parse(t))/6e4;return !t?'':m<60?`${Math.max(1,m|0)}m`:m<1440?`${m/60|0}h`:m<43200?`${m/1440|0}d`:m<525600?`${m/43200|0}mo`:`${m/525600|0}y`};
+async function loadGh(fresh){
+  if(ghBusy)return;ghBusy=ghAsked=true;
+  const btn=t=>{const b=stats.querySelector('button');if(view==='gh'&&b){b.disabled=ghBusy;b.textContent=t}},was=gh?.at+ghErr;btn('Refreshing…');
+  try{const r=await fetch('/api/github'+(fresh?'?fresh':'')),j=await r.json();if(r.ok){gh=j;ghErr='';try{localStorage.ghlast=JSON.stringify(j)}catch{}}else ghErr=j.error||'Something went wrong'}
+  catch{ghErr='Survey Corps is not answering.'}
+  ghBusy=false;btn('Refresh');
+  const typing=document.activeElement?.matches('.gh .addl')&&document.activeElement;
+  if(view==='gh'&&was!==gh?.at+ghErr)typing?typing.addEventListener('blur',render,{once:true}):render();  // only when something is new: a redraw mid-click (focusing the window asks too) would eat the click
+}
+function ghNav(){
+  if(rev)for(const l of ghLab)if(!allLabels().includes(l))ghPickLabel(l);  // renamed or deleted
+  const all=gh?.repos||[],rs=all.filter(r=>!ghHide.has(ghId(r))),inn=rs.filter(r=>ghHas(r)&&(!ghOpen||ghN(r))),out=[];
+  const btn=(text,n,on,f,h)=>{const b=el('button','nav'+(on?' on':''));if(h!=null){const i=el('i');i.style.setProperty('--h',h);b.append(i)}b.append(el('span',0,text),el('span','n',n));b.title=text;b.onclick=()=>{f();render()};return b};
+  const pick=v=>{ghSet=v;localStorage.ghset=v},own=o=>()=>{pick('');ghOwner=o;localStorage.ghowner=o},by=o=>inn.filter(r=>r.owner===o).length,who=ghWho();
+  out.push(btn('All repos',inn.length,!ghSet&&who==='',own('')));
+  for(const [k,name,set] of [['pinned','Pinned',ghPin],['hidden','Hidden',ghHide]]){const n=all.filter(r=>set.has(ghId(r))&&ghHas(r)&&(!ghOpen||ghN(r))).length;
+    if(set.size||ghSet===k)out.push(btn(name,n,ghSet===k,()=>pick(ghSet===k?'':k)))}
+  out.push(btn('Has open PRs or issues',all.filter(r=>ghIn(r)&&ghHas(r)&&(!who||r.owner===who)&&ghN(r)).length,ghOpen,()=>{ghOpen=!ghOpen;localStorage.ghopen=ghOpen?1:''}));
+  const ls=[...new Set([...repoLabels(),...ghLab])].sort((a,b)=>a.localeCompare(b));
+  if(ls.length)section(out,'Labels',ls.map(l=>btn(l,all.filter(r=>ghIn(r)&&ghHas(r)&&(!who||r.owner===who)&&(!ghOpen||ghN(r))&&ghLabels(r).includes(l)).length||'',ghLab.has(l),()=>ghPickLabel(l),lhue(l))));
+  const os=[...new Set(rs.map(r=>r.owner))].sort((a,b)=>(b===gh.me)-(a===gh.me)||by(b)-by(a)||a.localeCompare(b));
+  if(os.length)section(out,'Owners',os.map(o=>btn(o,by(o)||'',who===o,own(o))));
+  const e=el('button','linkbtn','Edit types & labels…');e.onclick=openManage;out.push(el('div'),e);
+  nav.replaceChildren(...out);
+}
+function ghCard(r){
+  const link=(cls,txt,url)=>{const a=el('a',cls,txt);a.href=url;a.target='_blank';return a};
+  const d=el('div','gh'+(r.archived?' archived':'')),h=el('div'),a=link('name',null,r.url);
+  if(r.owner!==gh.me)a.append(el('span','own',r.owner+'/'));a.append(r.name);h.append(a);
+  const acts=el('div','gha'),act=(set,ic,yes,no)=>{const on=set.has(ghId(r)),b=el('button','icon'+(on?' on':''));b.innerHTML=ic;b.title=on?no:yes;
+    b.setAttribute('aria-label',b.title+' '+ghId(r));b.setAttribute('aria-pressed',on);b.onclick=()=>ghToggle(set,r);acts.append(b)};
+  act(ghPin,SVG('<path d="M9 3h6l-1 6 4 4H6l4-4zM12 13v8"/>'),'Pin to the top','Unpin');
+  act(ghHide,SVG('<path d="M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6zM4 4l16 16"/>'),'Hide','Show again');d.append(acts);
+  for(const t of ['private','fork','archived'])if(r[t])h.append(el('span','tag',t));
+  d.append(h);if(r.text)d.append(el('div','desc',r.text));
+  const m=el('div','ghm');
+  if(r.lang){const l=el('span'),i=el('i');i.style.background=r.color||'var(--muted)';l.append(i,r.lang);m.append(l)}
+  if(r.stars)m.append(el('span',0,`★ ${r.stars}`));if(r.pushed)m.append(el('span',0,`pushed ${ago(r.pushed)} ago`));d.append(m);
+  const mine=ghLabels(r),setLabels=labels=>meta({op:'label_repo',name:ghId(r),labels});
+  for(const l of mine){const c=el('span','chip',l);c.style.setProperty('--h',lhue(l));c.title='Show only this label';c.onclick=()=>{if(!ghLab.has(l))ghPickLabel(l);render()};
+    const b=el('b',0,'×');b.title='Remove label';b.onclick=e=>{e.stopPropagation();setLabels(mine.filter(y=>y!==l))};c.append(b);m.append(c)}
+  const al=el('input','addl');al.setAttribute('list','labels');al.placeholder='+ label';al.setAttribute('aria-label','Add a label to '+ghId(r));
+  al.onchange=()=>al.value.trim()&&setLabels([...mine,al.value]);m.append(al);
+  for(const [k,name,path] of [['prs','pull request','/pulls'],['issues','issue','/issues']]){const g=r[k];if(!g.n)continue;
+    const s=el('div','ghs');s.append(link('',`${g.n} open ${name}${g.n===1?'':'s'} ›`,r.url+path));
+    for(const x of g.top){const e=link('ghr',null,x.url);e.title=`${x.title}\n#${x.n} by ${x.by}`+(x.ci?` · checks: ${x.ci.toLowerCase()}`:'');
+      if(x.ci){const c=el('b','ci '+x.ci,{SUCCESS:'✓',FAILURE:'✕',ERROR:'✕'}[x.ci]||'●');e.append(c)}
+      e.append(el('span',0,x.title),el('small',0,[x.draft&&'draft',x.by!==gh.me&&x.by,ago(x.at)].filter(Boolean).join(' · ')));s.append(e)}
+    d.append(s)}
+  return d;
+}
+function drawGh(){
+  list.hidden=mapbox.hidden=focusbar.hidden=ans.hidden=true;stopMap();
+  if(!ghAsked)loadGh();
+  sorts.hidden=false;sorts.replaceChildren(...Object.entries(GSORTS).map(([k,v])=>{const b=el('button',k===ghSort?'on':'',v);b.onclick=()=>{ghSort=k;localStorage.ghsort=k;render()};return b}));
+  const words=q.value.toLowerCase().split(/\s+/).filter(Boolean),who=ghWho(),rs=gh?.repos||[];
+  const shown=rs.filter(r=>ghIn(r)&&ghHas(r)&&(!who||r.owner===who)&&(!ghOpen||ghN(r))&&words.every(w=>[r.owner,r.name,r.text,r.lang,...ghLabels(r),...[...r.prs.top,...r.issues.top].map(x=>x.title)].join(' ').toLowerCase().includes(w)))
+    .sort((a,b)=>ghPin.has(ghId(b))-ghPin.has(ghId(a))||(ghSort==='name'?a.name.localeCompare(b.name):(ghSort==='open'?ghN(b)-ghN(a):0)||b.pushed.localeCompare(a.pushed)));
+  const sum=k=>shown.reduce((n,r)=>n+r[k].n,0);
+  const b=el('button','linkbtn',ghBusy?'Refreshing…':'Refresh');b.disabled=ghBusy;b.onclick=()=>loadGh(true);
+  stats.replaceChildren(gh?`${shown.length} of ${rs.length} repos · ${sum('prs')} open PRs · ${sum('issues')} open issues`+(ghErr?' · may be out of date':''):'',b);
+  ghgrid.replaceChildren(...shown.map(ghCard));
+  ghbox.replaceChildren(...ghErr?[el('div','warn','⚠︎ '+ghErr)]:[],...shown.length||ghErr?[]:[el('div','empty',gh?'No repo matches.':'Loading your repos from GitHub…')],ghgrid);
+}
+addEventListener('focus',()=>view==='gh'&&loadGh());  // back from GitHub: show what changed (the server asks at most every 2 min)
 async function load(){[lib,st,tasks]=await Promise.all(['/api/library','/api/status','/api/labeled'].map(u=>fetch(u).then(r=>r.json())));
   others=tasks.filter(x=>x.labels.length);index();rev=st.lib_rev;trev=st.rev;render();pill()}
 function pill(){  // Argo status, as in Task Manager
@@ -4996,7 +5172,7 @@ function mrow(name,count,ren,del,h){
 for(const [i,op] of [[m_ng,'add_group'],[m_nl,'add_label']])
   i.onkeydown=async e=>{if(e.key!=='Enter')return;e.preventDefault();const name=i.value.trim();i.value='';if(name){await meta({op,name});drawManage()}};
 function drawManage(){
-  const n=f=>[...lib.items,...others].filter(f).length;
+  const n=f=>[...lib.items,...others,...Object.values(lib.repos||{})].filter(f).length;
   m_groups.replaceChildren(...lib.groups.map(g=>mrow(g,n(x=>x.group===g),to=>meta({op:'rename_group',name:g,to}),
     ()=>confirm(`Delete the type "${g}"? Its items stay, with no type.`)&&meta({op:'delete_group',name:g}))));
   m_labels.replaceChildren(...allLabels().map(l=>mrow(l,n(x=>x.labels.includes(l)),to=>meta({op:'rename_label',name:l,to}),
@@ -5107,6 +5283,7 @@ let asking=null;  // AbortController of the running Argo search
 const wordy=v=>v.endsWith('?')||v.split(/\s+/).length>2||/^(what|where|which|who|when|why|how|find|show|list|any|is|are|do|did|can)\b/i.test(v);
 q.onkeydown=async e=>{
   if(e.key==='Escape'){asking?.abort();q.value='';ans.hidden=true;render();q.blur()}
+  if(view==='gh')return;  // only filters
   const v=q.value.trim();
   // Enter: a question or request goes to Argo; a keyword or two that the filter already matches stays a plain search
   if(e.key==='Enter'&&v&&(wordy(v)||!list.querySelector('.c'))){

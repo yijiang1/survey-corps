@@ -559,6 +559,49 @@ app.argo = lambda prompt, n, **kw: seen.append(kw.get("image")) or '{"summary": 
 lib_enrich(x["id"])
 assert seen[-1] is None  # read once: later passes use the transcription, not the image
 app.config = _cfg
+
+# GitHub view: pages are followed, null repos/authors/checks survive, answers are cached, no login gives a readable error
+import json
+def ghr(name, **kw):
+    none = {"totalCount": 0, "nodes": []}
+    return {"name": name, "url": "u", "description": None, "isPrivate": True, "isFork": False, "isArchived": False, "stargazerCount": 0,
+            "pushedAt": None, "owner": {"login": "me"}, "primaryLanguage": None, "pullRequests": none, "issues": none, **kw}
+pr = {"number": 7, "title": "Fix", "url": "p", "updatedAt": "2026-12-01T00:00:00Z", "isDraft": True, "author": None,
+      "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]}}
+pages = {None: ([ghr("a", pullRequests={"totalCount": 9, "nodes": [pr, {**pr, "commits": {"nodes": [{"commit": {"statusCheckRollup": None}}]}}]}), None], "c1"),
+         "c1": ([ghr("b")], None)}
+calls = []
+def gql(url, headers=None, data=None):
+    after = json.loads(data)["variables"]["after"]
+    calls.append(after)
+    nodes, nxt = pages[after]
+    return json.dumps({"data": {"viewer": {"login": "me", "repositories": {"nodes": nodes, "pageInfo": {"hasNextPage": bool(nxt), "endCursor": nxt}}}}})
+_fetch, _token, app.fetch, app.gh_token = app.fetch, app.gh_token, gql, lambda: "t"
+g = app.github()
+assert g["me"] == "me" and [r["name"] for r in g["repos"]] == ["a", "b"] and calls == [None, "c1"], g
+assert g["repos"][0]["prs"]["n"] == 9 and [(e["by"], e["draft"], e["ci"]) for e in g["repos"][0]["prs"]["top"]] == [("ghost", True, "FAILURE"), ("ghost", True, "")]
+app.github()
+assert len(calls) == 2
+app.gh_token = lambda: ""
+try:
+    app.github(fresh=True)
+    assert False, "no login"
+except ValueError as e:
+    assert "gh auth login" in str(e)
+app.fetch, app.gh_token = _fetch, _token
+
+# labels on GitHub repos: shared with everything else, so renames and deletes reach them
+lib = {"groups": [], "labels": {}, "items": []}
+app.lib_meta(lib, {"op": "label_repo", "name": "me/a.b", "labels": [" work ", "game", "", "work"]})
+assert lib["repos"] == {"me/a.b": {"labels": ["game", "work"]}}, lib
+app.lib_meta(lib, {"op": "rename_label", "name": "game", "to": "Games"})
+app.lib_meta(lib, {"op": "delete_label", "name": "work"})
+assert lib["repos"]["me/a.b"]["labels"] == ["Games"], lib
+app.save_lib(lib)
+assert "Games" in app.all_labels()
+app.lib_meta(lib, {"op": "label_repo", "name": "me/a.b", "labels": []})
+app.lib_meta(lib, {"op": "label_repo", "name": "not a repo", "labels": ["x"]})
+assert lib["repos"] == {}, lib
 print("ok")
 
 # Remote files: the script that runs on the host, run here instead of over ssh
