@@ -558,3 +558,28 @@ lib_enrich(x["id"])
 assert seen[-1] is None  # read once: later passes use the transcription, not the image
 app.config = _cfg
 print("ok")
+
+# Remote files: the script that runs on the host, run here instead of over ssh
+import sys
+_run, _cfg, _need = app.subprocess.run, app.config, app.gateway_needed
+app.config, app.gateway_needed = lambda: {"remotes": ["me@a.x"]}, lambda t: False
+app.subprocess.run = lambda cmd, **kw: _run([sys.executable, "-"], **kw)
+d = Path(tempfile.mkdtemp()).resolve()
+(d / "sub").mkdir(); (d / "it's \"é\".txt").write_text("hi\nthere"); (d / "x.bin").write_bytes(b"\0\n\1"); (d / "p.png").write_bytes(b"\x89PNG\n\0")
+(d / "gone").symlink_to(d / "nowhere"); (d / "page.html").write_text("<script>"); os.mkfifo(d / "pipe")
+v = app.remote_view("me@a.x", str(d))
+assert [x["name"] for x in v["items"]] == ["sub", "gone", "it's \"é\".txt", "p.png", "page.html", "pipe", "x.bin"] and v["items"][0]["dir"], v
+assert app.remote_view("me@a.x", str(d / "it's \"é\".txt"))["text"] == "hi\nthere"
+assert app.remote_view("me@a.x", str(d / "x.bin"))["kind"] == "binary" and app.remote_view("me@a.x", str(d / "p.png"))["kind"] == "image"
+assert app.remote_file("me@a.x", str(d / "p.png"), 99)[1] == b"\x89PNG\n\0"  # bytes intact, newline included
+assert app.remote_view("me@a.x", str(d / "nope"))["error"] and app.remote_view("me@a.x", str(d / "pipe"))["error"]  # and no hang
+assert ".html" not in app.PREVIEW and ".svg" not in app.PREVIEW  # would run scripts with this app's origin
+for host, need in (("-oProxyCommand=x", False), ("me@a.x", True)):  # only configured hosts; never past a gateway that needs a login
+    app.gateway_needed = lambda t: need
+    try:
+        app.remote_file(host, "/")
+        assert False, host
+    except ValueError:
+        pass
+app.subprocess.run, app.config, app.gateway_needed = _run, _cfg, _need
+print("ok")

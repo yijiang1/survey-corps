@@ -925,6 +925,70 @@ def remote_scan(target):
         pass
 
 
+FILES_MAX = 2000  # folder entries listed; beamline folders can hold 100k frames, and each one costs a stat over NFS
+# Runs on the host after "path, limit = ..." : one JSON line about the path, then the first `limit` bytes if it's a file
+REMOTE_FILES = f"""
+import json, os, stat, sys
+path = os.path.abspath(os.path.expanduser(path or "~"))
+out, data = dict(path=path), b""
+try:
+    st = os.stat(path)
+    if stat.S_ISDIR(st.st_mode):
+        found = sorted(os.scandir(path), key=lambda e: (not e.is_dir(), e.name.lower()))
+        out.update(total=len(found), items=[])
+        for e in found[:{FILES_MAX}]:
+            try:
+                s = e.stat()
+            except OSError:  # broken link
+                s = e.stat(follow_symlinks=False)
+            out["items"].append(dict(name=e.name, dir=e.is_dir(), size=s.st_size, mtime=s.st_mtime))
+    elif stat.S_ISREG(st.st_mode):  # not a pipe or device: reading one can hang
+        out.update(size=st.st_size, mtime=st.st_mtime)
+        with open(path, "rb") as f:
+            data = f.read(limit)
+    else:
+        out["error"] = "Not a regular file"
+except OSError as e:
+    out["error"] = e.strerror or str(e)
+sys.stdout.buffer.write(json.dumps(out).encode() + b"\\n" + data)
+"""
+PREVIEW = {**IMAGE, ".pdf": "application/pdf"}  # shown as they are; never add html or svg: they'd run scripts as this app
+TEXT_MAX, RAW_MAX = 512 * 1024, 50 * 1024 * 1024
+
+
+def remote_file(target, path, limit=0):
+    """(info, first `limit` bytes) of a path on one of config's "remotes", read-only. info: {"path"} plus "items" and
+    "total" (folder), "size" and "mtime" (file) or "error". Raises ValueError when the host can't be asked."""
+    if target not in config().get("remotes", []):
+        raise ValueError("Unknown host")
+    if gateway_needed(target):
+        raise ValueError(f"Log in to {gateway()} first (the pill in the Task Manager header).")
+    # one shared connection per host, kept 10 min, so each click doesn't pay for a new login
+    ssh = ["ssh", "-x", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15",
+           "-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/sc-%C", "-o", "ControlPersist=600"]
+    try:
+        r = subprocess.run(ssh + [target, "python3 -"], capture_output=True, timeout=90,
+                           input=f"path, limit = {ascii(path)}, {int(limit)}\n{REMOTE_FILES}".encode())
+        head, _, data = r.stdout.partition(b"\n")
+        return json.loads(head), data
+    except subprocess.TimeoutExpired:
+        raise ValueError("The host took too long to answer.")
+    except ValueError:
+        raise ValueError(r.stderr.decode("utf-8", "replace").strip()[-300:] or "Could not read from the host.")
+
+
+def remote_view(target, path):
+    """What the Files page shows for a path: remote_file()'s info, plus "kind" (image, pdf, text, binary) and "text"."""
+    ctype = PREVIEW.get(os.path.splitext(path)[1].lower())
+    info, data = remote_file(target, path, 0 if ctype else TEXT_MAX)
+    if "size" in info:
+        info["kind"] = "pdf" if ctype == "application/pdf" else "image" if ctype else "binary" if b"\0" in data else "text"
+        if info["kind"] == "text":
+            info["text"] = data.decode("utf-8", "replace")
+        info["cut"] = info["size"] > (RAW_MAX if ctype else TEXT_MAX)
+    return info
+
+
 def cache_expiry(transcript):
     return transcript_info(transcript)["cached_until"]
 
@@ -2239,6 +2303,24 @@ class H(BaseHTTPRequestHandler):
             self.reply(200, LIB_PAGE.encode(), "text/html; charset=utf-8")
         elif self.path == "/levi":
             self.reply(200, LEVI_PAGE.encode(), "text/html; charset=utf-8")
+        elif self.path == "/files":
+            self.reply(200, FILES_PAGE.encode(), "text/html; charset=utf-8")
+        elif self.path == "/api/remotes":
+            self.reply(200, json.dumps(config().get("remotes", [])).encode())
+        elif urlparse(self.path).path in ("/api/files", "/api/files/raw"):  # ?host=user@host&path=/...; raw: an image or PDF
+            if self.headers.get("Host") != urlparse(ORIGIN).netloc:  # a website whose DNS points here, or a remote's tunnel
+                return self.reply(403)
+            u = urlparse(self.path)
+            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            host, path = q.get("host", ""), q.get("path", "")
+            try:
+                if u.path == "/api/files":
+                    return self.reply(200, json.dumps(remote_view(host, path)).encode())
+                ctype = PREVIEW.get(os.path.splitext(path)[1].lower())
+                info, data = remote_file(host, path, RAW_MAX) if ctype else ({}, b"")
+                self.reply(200, data, ctype) if "size" in info and "error" not in info else self.reply(404)
+            except ValueError as e:
+                self.reply(502, json.dumps({"error": str(e)}).encode())
         elif self.path == "/api/agents":
             self.reply(200, json.dumps(agents()).encode())
         elif self.path == "/api/dictate":
@@ -3569,13 +3651,14 @@ a.c[href]:hover{background:var(--hover)}a.c:not([href]){cursor:default}
 details summary{cursor:pointer;color:var(--muted);font-size:12.5px;margin:12px 0 4px;user-select:none}
 .earlier a.c{opacity:.75}.earlier .t{font-weight:500}
 .empty{text-align:center;color:var(--muted);padding:60px 0;font-size:15px}
+#files{margin-left:auto}#files,h3 a{color:var(--accent);text-decoration:none;font-weight:400;white-space:nowrap}h3 a{font-size:12px}
 </style>
-<header><div class=top><h1>Coding Sessions</h1><span id=stats></span></div>
+<header><div class=top><h1>Coding Sessions</h1><span id=stats></span><a id=files href=/files hidden>Remote files</a></div>
 <div class=bar><input id=q placeholder="Search sessions" autocomplete=off>
 <div class=seg><button data-f=active class=on>Active</button><button data-f=all>All</button></div></div></header>
 <main id=list></main>
 <script>
-let rows = [], filter = "active", openEarlier = new Set()
+let remotes = [], rows = [], filter = "active", openEarlier = new Set()
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c])
 const ago = m => m < 1 ? "just now" : m < 60 ? m + "m" : Math.floor(m / 60) + "h"
 // active: doing something, needs you, still cached, or used in the last hour
@@ -3593,8 +3676,10 @@ const card = a => `<a class="c ${a.state}" ${a.open ? `href="${esc(a.open)}" tar
 function byFolder(list) {
   const g = {}
   for (const a of list) (g[a.dir || "?"] ??= []).push(a)
+  const host = list[0]?.host && remotes.find(r => r.split("@").pop().split(".")[0] == list[0].host)
+  const files = dir => host && dir ? `<a href="/files#${esc(new URLSearchParams({host, path: dir}))}">Files</a>` : ""
   return Object.entries(g).map(([dir, l]) =>
-    `<h3>${esc(dir.split("/").filter(Boolean).pop() || dir)}<span><bdi>${esc(dir)}</bdi></span></h3>${l.map(card).join("")}`).join("")
+    `<h3>${esc(dir.split("/").filter(Boolean).pop() || dir)}<span><bdi>${esc(dir)}</bdi></span>${files(dir)}</h3>${l.map(card).join("")}`).join("")
 }
 function render() {
   const q = document.getElementById("q").value.toLowerCase()
@@ -3620,10 +3705,88 @@ document.querySelectorAll(".seg button").forEach(b => b.onclick = () => {
   filter = b.dataset.f; document.querySelectorAll(".seg button").forEach(x => x.classList.toggle("on", x == b)); render()
 })
 async function load() { try { rows = await (await fetch("/api/agents")).json(); render() } catch (e) {} }
+fetch("/api/remotes").then(r => r.json()).then(r => { remotes = r; document.getElementById("files").hidden = !r.length; render() })
 load(); setInterval(load, 5000)
 setInterval(() => document.querySelector(".cache") && render(), 1000)  // live countdowns
 </script>"""
 
+
+FILES_PAGE = r"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>Remote Files</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f5f7;--card:#fff;--text:#1d1d1f;--muted:#6e6e73;--line:#e2e2e7;--hover:#f0f0f4;--accent:#0a84ff;--red:#d70015}
+@media (prefers-color-scheme:dark){:root{--bg:#1c1c1e;--card:#2a2a2d;--text:#f2f2f7;--muted:#98989f;--line:#3a3a3d;--hover:#323236;--red:#ff6961}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{font:13.5px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;margin:0;background:var(--bg);color:var(--text)}
+button,input,select{font:inherit;color:inherit}a{color:var(--accent);text-decoration:none}
+header{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 85%,transparent);backdrop-filter:blur(12px);
+  padding:14px 20px 10px;border-bottom:1px solid var(--line)}
+.top{display:flex;align-items:baseline;gap:10px;margin-bottom:10px}h1{font-size:20px;margin:0;flex:1}
+.bar{display:flex;gap:8px;align-items:center}
+.bar input:not([type]),select{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 10px}
+.bar input:not([type]){flex:1;min-width:80px}.bar label{color:var(--muted);white-space:nowrap}
+#crumbs{margin-top:10px;overflow-wrap:anywhere}
+main{padding:10px 20px 40px}main.busy{opacity:.5}
+.f{display:flex;gap:10px;padding:6px 10px;border-radius:7px;color:inherit}.f:hover{background:var(--hover)}
+.f b{flex:1;min-width:0;font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.f.d b{font-weight:600}
+.f span{flex:none;width:80px;text-align:right;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}.f span+span{width:130px}
+.note{color:var(--muted);margin:4px 10px 10px}.err{color:var(--red)}
+pre{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;margin:0;overflow:auto;font:12px/1.5 ui-monospace,Menlo,monospace;tab-size:4}
+img{max-width:100%;background:#fff;border:1px solid var(--line)}iframe{width:100%;height:calc(100vh - 190px);border:1px solid var(--line)}
+</style>
+<header><div class=top><h1>Remote Files</h1><a id=code target=_blank hidden>Open in VS Code</a><a href=/levi>Coding sessions</a></div>
+<div class=bar><select id=host aria-label=Host></select><input id=q placeholder="Filter, or type a path and press Enter" autocomplete=off spellcheck=false>
+<select id=sort aria-label=Sort><option value=name>Name</option><option value=mtime>Newest</option><option value=size>Largest</option></select>
+<label><input type=checkbox id=dots> Hidden</label></div>
+<div id=crumbs></div></header>
+<main id=list></main>
+<script>
+const $ = id => document.getElementById(id)
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c])
+const size = n => { let i = 0; while (n >= 1000 && i < 4) { n /= 1000; i++ } return (i && n < 10 ? n.toFixed(1) : Math.round(n)) + " " + ["B", "KB", "MB", "GB", "TB"][i] }
+const when = t => new Date(t * 1000).toLocaleString([], {year: "2-digit", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"})
+const link = path => "#" + new URLSearchParams({host: $("host").value, path})  // the place is in the hash, so Back works
+const join = (dir, name) => dir.replace(/\/$/, "") + "/" + name
+let cur = null, turn = 0
+function render() {
+  if (!cur) return
+  const q = $("q").value.toLowerCase(), by = $("sort").value, isPath = /^[~/]/.test(q)
+  const items = cur.items.filter(x => ($("dots").checked || x.name[0] != ".") && (isPath || x.name.toLowerCase().includes(q)))
+  if (by != "name") items.sort((a, b) => b.dir - a.dir || b[by] - a[by])
+  $("list").innerHTML = (cur.total > cur.items.length ? `<p class=note>Showing the first ${cur.items.length} of ${cur.total}, by name.</p>` : "") +
+    (items.map(x => `<a class="f ${x.dir ? "d" : ""}" href="${esc(link(join(cur.path, x.name)))}" title="${esc(x.name)}"><b>${x.dir ? "📁" : "📄"} ${esc(x.name)}</b>
+      <span>${x.dir ? "" : size(x.size)}</span><span>${when(x.mtime)}</span></a>`).join("") || `<p class=note>${cur.items.length ? "Nothing matches (hidden files are off unless ticked)." : "Empty folder"}</p>`)
+}
+async function go() {
+  const h = new URLSearchParams(location.hash.slice(1)), me = ++turn
+  if ([...$("host").options].some(o => o.value == h.get("host"))) $("host").value = h.get("host")
+  const host = $("host").value, args = p => new URLSearchParams({host, path: p})
+  cur = null; $("q").value = ""; $("code").hidden = true; $("list").className = "busy"
+  $("crumbs").textContent = "Loading " + (h.get("path") || "home folder") + "…"
+  let d
+  try { d = await (await fetch("/api/files?" + args(h.get("path") || ""))).json() } catch (e) { d = {error: "Survey Corps is not running."} }
+  if (me != turn) return  // clicked on meanwhile
+  $("list").className = ""; scrollTo(0, 0)
+  const parts = (d.path || "").split("/").filter(Boolean)
+  $("crumbs").innerHTML = d.path ? `<a href="${esc(link("/"))}">/</a> ` + parts.map((p, i) => `<a href="${esc(link("/" + parts.slice(0, i + 1).join("/")))}">${esc(p)}</a>`).join(" / ") : ""
+  if (d.error) return $("list").innerHTML = `<p class="note err">${esc(d.error)}</p>`
+  // VS Code takes a path for a folder unless it ends in :line
+  $("code").href = `vscode://vscode-remote/ssh-remote+${host}${d.path.split("/").map(encodeURIComponent).join("/")}${d.items ? "" : ":1"}`
+  $("code").hidden = false
+  if (d.items) { cur = d; return render() }
+  const raw = esc("/api/files/raw?" + args(d.path)), big = d.cut && d.kind != "text" && d.kind != "binary"
+  $("list").innerHTML = `<p class=note>${size(d.size)} · ${when(d.mtime)}${d.cut && d.kind == "text" ? " · showing the first 512 KB" : ""}</p>` +
+    (big ? "<p class=note>Too big to preview (over 50 MB).</p>" : d.kind == "text" ? `<pre>${esc(d.text)}</pre>` : d.kind == "image" ? `<img src="${raw}" alt="">`
+    : d.kind == "pdf" ? `<iframe src="${raw}" title=PDF></iframe>` : "<p class=note>Binary file: no preview.</p>")
+}
+$("host").onchange = () => { location.hash = link("") }
+$("q").oninput = $("sort").onchange = $("dots").onchange = render
+$("q").onkeydown = e => { if (e.key == "Enter" && /^[~/]/.test(e.target.value)) location.hash = link(e.target.value.trim()) }
+onhashchange = go
+fetch("/api/remotes").then(r => r.json()).then(r => {
+  $("host").innerHTML = r.map(h => `<option value="${esc(h)}">${esc(h.split("@").pop().split(".")[0])}</option>`).join("")
+  r.length ? go() : $("list").innerHTML = '<p class=note>No remote machines yet. Add "remotes": ["user@host"] to data/config.json.</p>'
+})
+</script>"""
 
 LIB_PAGE = r"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>Library</title>
 <style>
