@@ -977,7 +977,8 @@ except OSError as e:
 sys.stdout.buffer.write(json.dumps(out).encode() + b"\\n" + data)
 """
 HTML = "text/html; charset=utf-8"
-PREVIEW = {**IMAGE, ".pdf": "application/pdf", ".html": HTML, ".htm": HTML}  # shown as they are
+PREVIEW = {**IMAGE, ".pdf": "application/pdf", ".html": HTML, ".htm": HTML,  # shown as they are
+           ".tif": "image/tiff", ".tiff": "image/tiff"}  # ponytail: WebKit draws these itself, unscaled, first page only; convert on the host (numpy) if float or stacks matter
 # HTML runs its scripts, but as a site of its own: it can't read or change anything in this app. Also needed for svg if added
 SANDBOX = {"Content-Security-Policy": "sandbox allow-scripts"}
 TEXT_MAX, RAW_MAX = 512 * 1024, 50 * 1024 * 1024
@@ -1062,13 +1063,94 @@ def remote_file(target, path, limit=0, sort="name", desc=False, folders=True):
                               f"{bool(desc)}, {bool(folders)}\n{REMOTE_FILES}")
 
 
+# Runs on the host after "path = ...": what's in an HDF5 file. The login's python3 may lack h5py while one of its conda
+# environments has it, so the reading part runs in whichever Python does. Values go as text: JSON has no NaN.
+H5_READ = r"""
+import json, sys
+import h5py, numpy as np
+MAX = 2000
+items = []
+def fmt(x):
+    if isinstance(x, bytes):
+        return x.decode("utf-8", "replace")
+    if isinstance(x, (float, np.floating)):
+        return "%.6g" % x
+    if isinstance(x, (list, tuple, np.ndarray)) and np.ndim(x):
+        return "[" + ", ".join(map(fmt, x)) + "]"
+    return str(x[()] if isinstance(x, np.ndarray) else x)
+def small(d):  # the whole of a small dataset, the start and end of a longer row of numbers
+    if d.shape is None:
+        return "empty"
+    if d.size <= 16:
+        return fmt(d[()])
+    if len(d.shape) == 1 and d.dtype.kind in "iuf":
+        return "%s … %s" % (", ".join(map(fmt, d[:4])), fmt(d[-1]))
+    return ""
+def kind(dt):
+    return "text" if dt.kind == "S" or h5py.check_dtype(vlen=dt) in (str, bytes) else str(dt)
+def attempt(f, *a):
+    try:
+        return f(*a)[:2000]
+    except Exception as e:
+        return "(unreadable: %s)" % e
+def add(name, depth, o, link=""):
+    x = dict(name=name, depth=depth, link=link, group=isinstance(o, h5py.Group))
+    if isinstance(o, h5py.Dataset):
+        x.update(shape=None if o.shape is None else list(o.shape), type=attempt(kind, o.dtype), value=attempt(small, o), packed=str(o.compression or ""))
+    if o is not None:
+        x["attrs"] = [[k, attempt(lambda: fmt(o.attrs[k]))] for k in list(o.attrs)[:50]]
+    items.append(x)
+def walk(g, depth, above):
+    for name in g:
+        if len(items) >= MAX:
+            return
+        l = g.get(name, getlink=True)
+        link = l.path if isinstance(l, h5py.SoftLink) else l.filename + " : " + l.path if isinstance(l, h5py.ExternalLink) else ""
+        try:
+            o = g[name]
+        except Exception:
+            o = None  # a link to something that isn't there
+        add(name, depth, o, link)
+        if isinstance(o, h5py.Group) and not link and o.id not in above:  # a group can hold itself
+            walk(o, depth + 1, above + [o.id])
+with h5py.File(sys.argv[1], "r") as f:
+    if f.attrs:
+        add("/", 0, f)
+    walk(f, 0, [f.id])
+print(json.dumps(dict(items=items, more=len(items) >= MAX)))
+"""
+REMOTE_H5 = f"""
+import glob, json, os, subprocess, sys
+def pythons():
+    yield sys.executable, sys.prefix
+    try:
+        envs = open(os.path.expanduser("~/.conda/environments.txt")).read().split("\\n")
+    except OSError:
+        envs = []
+    for e in envs + glob.glob(os.path.expanduser("~/*/envs/*")) + ["/usr"]:
+        yield os.path.join(e, "bin", "python3"), e
+def has(e):
+    return e and any(glob.glob(os.path.join(e, d, "h5py")) for d in ("lib*/python3*/site-packages", "lib/python3/dist-packages"))
+exe = next((p for p, e in pythons() if has(e) and os.path.exists(p)), None)
+if not exe:
+    out = dict(error="Looking inside needs the h5py package on that computer (pip install h5py).")
+else:  # no locking: never in the way of a program writing the file
+    r = subprocess.run([exe, "-c", {ascii(H5_READ)}, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ, HDF5_USE_FILE_LOCKING="FALSE"))
+    lines = r.stderr.decode("utf-8", "replace").strip().split("\\n")
+    out = dict(error="Could not read it: " + lines[-1]) if r.returncode else json.loads(r.stdout.decode())
+print(json.dumps(out))
+"""
+
+
 def remote_view(target, path, **order):
-    """What the Files page shows for a path: remote_file()'s info, plus "kind" (image, pdf, html, text, binary), "text",
-    and "edit" when the text can be edited and saved without changing anything else in the file."""
+    """What the Files page shows for a path: remote_file()'s info, plus "kind" (image, pdf, html, text, h5, binary), "text",
+    "h5" ({"items", "more"} or {"error"}), and "edit" when the text can be edited and saved without changing anything else in the file."""
     ctype = PREVIEW.get(os.path.splitext(path)[1].lower())
     info, data = remote_file(target, path, 0 if ctype and ctype != HTML else TEXT_MAX, **order)
     if "size" in info and "error" not in info:
-        info["kind"] = "pdf" if ctype == "application/pdf" else "html" if ctype == HTML else "image" if ctype else "binary" if b"\0" in data else "text"
+        info["kind"] = "pdf" if ctype == "application/pdf" else "html" if ctype == HTML else "image" if ctype else "h5" if data.startswith(b"\x89HDF\r\n\x1a\n") else "binary" if b"\0" in data else "text"
+        if info["kind"] == "h5":
+            info["h5"] = remote_run(target, f"path = {ascii(info['path'])}\n{REMOTE_H5}")[0]
         info["cut"] = info["size"] > (RAW_MAX if ctype else TEXT_MAX)
         if info["kind"] in ("text", "html"):
             info["text"] = data.decode("utf-8", "replace")
@@ -4280,6 +4362,9 @@ pre,textarea{background:var(--card);color:inherit;border:1px solid var(--line);b
 pre{overflow:auto}textarea{display:block;width:100%;height:calc(100vh - 215px);resize:vertical;white-space:pre;overflow:auto;outline:none}
 textarea:focus{border-color:var(--accent)}
 img{max-width:100%;background:#fff;border:1px solid var(--line)}iframe{width:100%;height:calc(100vh - 215px);border:1px solid var(--line)}
+.h{display:grid;grid-template-columns:minmax(140px,1fr) 130px 76px minmax(0,1.3fr);gap:2px 12px;padding:4px 10px;border-top:1px solid var(--line);align-items:baseline}
+.h b{font-weight:400;overflow-wrap:anywhere}.h.g b{font-weight:600}.h span,.h small{color:var(--muted);font-size:12px}.h code{font:12px ui-monospace,Menlo,monospace;overflow-wrap:anywhere;max-height:8em;overflow:auto}
+.h .at{grid-column:1/-1;overflow-wrap:anywhere}
 #jobs{position:sticky;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:8px 20px;max-height:40vh;overflow:auto}
 .j{display:flex;gap:10px;align-items:center;padding:3px 0}.j b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:0 1 auto}
 .j span{color:var(--muted);font-size:12px;flex:1;min-width:80px}.j progress{width:120px;flex:none}
@@ -4446,6 +4531,12 @@ ondragover = e => { e.preventDefault(); if (cur) document.body.classList.add("ov
 ondragleave = e => { if (!e.relatedTarget) document.body.classList.remove("over") }
 ondrop = e => { e.preventDefault(); document.body.classList.remove("over") }
 
+// --- what's inside an HDF5 file ---
+const h5 = d => d.error ? `<p class=note>${esc(d.error)}</p>` : d.items.map(x => `<div class="h ${x.group ? "g" : ""}" style="padding-left:${10 + x.depth * 18}px">
+  <b>${esc(x.name)}${x.link ? ` <small>→ ${esc(x.link)}</small>` : ""}</b><span>${x.type ? esc(x.shape?.join(" × ") || "") : ""}</span><span title="${x.packed ? "compressed: " + esc(x.packed) : ""}">${esc(x.type)}</span><code>${esc(x.value)}</code>
+  ${x.attrs?.length ? `<small class=at>${x.attrs.map(([k, v]) => `${esc(k)} = ${esc(v)}`).join(" · ")}</small>` : ""}</div>`).join("")
+  + (d.more ? `<p class=note>Showing the first ${d.items.length} entries.</p>` : d.items.length ? "" : "<p class=note>Empty file</p>")
+
 // --- open a place ---
 async function go() {
   const h = new URLSearchParams(location.hash.slice(1)), me = ++turn, moved = here != location.hash
@@ -4464,12 +4555,12 @@ async function go() {
   if (d.error) return $("list").innerHTML = `<p class="note err">${esc(d.error)}</p>`
   if (d.items) { cur = d; $("cols").hidden = false; render(); return scrollTo(0, moved ? 0 : scroll) }
   file = d; tools(); scrollTo(0, 0)
-  const raw = esc("/api/files/raw?" + args(d.path)), big = d.cut && d.kind != "text" && d.kind != "binary"
+  const raw = esc("/api/files/raw?" + args(d.path)), big = d.cut && !/^(text|binary|h5)$/.test(d.kind)
   const src = d.kind == "html" && !big, part = d.size > 512 * 1024 ? " · showing the first 512 KB" : ""
-  $("list").innerHTML = `<p class=note>${size(d.size)} · ${when(d.mtime)}${d.kind == "text" ? part : ""}${src ? " · <a href=# id=src>Show source</a>" : ""}</p>` +
+  $("list").innerHTML = `<p class=note>${size(d.size)} · ${when(d.mtime)}${d.kind == "text" ? part : ""}${/\.tiff?$/i.test(d.path) && !big ? " · contrast as stored; a stack shows its first image" : ""}${src ? " · <a href=# id=src>Show source</a>" : ""}</p>` +
     (big ? "<p class=note>Too big to preview (over 50 MB).</p>" : d.kind == "text" ? `<pre>${esc(d.text)}</pre>` : d.kind == "image" ? `<img src="${raw}" alt="">`
     : d.kind == "pdf" ? `<iframe src="${raw}" title=PDF></iframe>` : src ? `<iframe src="${raw}" sandbox=allow-scripts title=Page></iframe><pre hidden>${esc(d.text)}</pre>`
-    : "<p class=note>Binary file: no preview.</p>")
+    : d.kind == "h5" ? h5(d.h5) : "<p class=note>Binary file: no preview.</p>")
   if (src) $("src").onclick = e => {
     e.preventDefault()
     const pre = $("list").querySelector("pre"), page = $("list").querySelector("iframe")

@@ -618,6 +618,12 @@ assert app.remote_view("me@a.x", str(d / "it's \"é\".txt"))["text"] == "hi\nthe
 assert app.remote_view("me@a.x", str(d / "x.bin"))["kind"] == "binary" and app.remote_view("me@a.x", str(d / "p.png"))["kind"] == "image"
 assert app.remote_file("me@a.x", str(d / "p.png"), 99)[1] == b"\x89PNG\n\0"  # bytes intact, newline included
 assert app.remote_view("me@a.x", str(d / "nope"))["error"] and app.remote_view("me@a.x", str(d / "pipe"))["error"]  # and no hang
+(d / "obj.TIFF").write_bytes(b"II*\0")
+assert app.remote_view("me@a.x", str(d / "obj.TIFF"))["kind"] == "image"
+(d / "r.nxs").write_bytes(b"\x89HDF\r\n\x1a\n\0")  # known by its content, not its name; a damaged one gives a message
+v = app.remote_view("me@a.x", str(d / "r.nxs"))
+assert v["kind"] == "h5" and v["h5"]["error"], v
+compile(app.H5_READ, "H5_READ", "exec")
 v = app.remote_view("me@a.x", str(d / "page.html"))
 assert (v["kind"], v["text"]) == ("html", "<script>") and ".svg" not in app.PREVIEW, v
 # remote HTML is always served sandboxed, even opened outside the page's frame: its scripts must not get this app's origin
