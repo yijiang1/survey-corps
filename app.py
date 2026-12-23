@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Survey Corps: local todo list fed by emails dragged from Outlook. Run: python3 app.py"""
 from collections import Counter
-import base64, html, inspect, io, json, os, re, signal, socket, sqlite3, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid, zipfile
+import base64, html, inspect, io, json, os, re, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid, zipfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from email import message_from_bytes, policy
@@ -881,8 +881,18 @@ def transcript_info(transcript):
     return out
 
 
+def host_label(target):
+    """A host's short name; with the account in front when "remotes" has another account on the same computer."""
+    short = lambda t: t.split("@")[-1].split(".")[0]
+    remotes = config().get("remotes", [])
+    same = [r for r in remotes if r != target and short(r) == short(target)]
+    if target in remotes and any(r.split("@")[0] == target.split("@")[0] for r in same):
+        return target  # same account and short name, another domain
+    return f"{target.split('@')[0]}@{short(target)}" if any(r.split("@")[0] != target.split("@")[0] for r in same) else short(target)
+
+
 def remote_tool(host):
-    return f"Claude Code @{host.split('@')[-1].split('.')[0]}"
+    return f"Claude Code @{host_label(host)}"
 
 
 def remote_open(host, cwd):
@@ -925,23 +935,37 @@ def remote_scan(target):
         pass
 
 
-FILES_MAX = 2000  # folder entries listed; beamline folders can hold 100k frames, and each one costs a stat over NFS
-# Runs on the host after "path, limit = ..." : one JSON line about the path, then the first `limit` bytes if it's a file
+FILES_MAX = 2000  # folder entries listed; beamline folders can hold 100k frames
+# Runs on the host after "path, limit, sort, desc, folders = ..." : one JSON line about the path, then the first `limit`
+# bytes if it's a file. Sorting happens here so that "newest" is right even when only FILES_MAX of a folder are sent.
 REMOTE_FILES = f"""
-import json, os, stat, sys
+import json, os, re, stat, sys
 path = os.path.abspath(os.path.expanduser(path or "~"))
 out, data = dict(path=path), b""
+def meta(e):
+    for follow in (True, False):  # False: a broken link
+        try:
+            s = e.stat(follow_symlinks=follow)
+            return dict(name=e.name, dir=e.is_dir(), size=s.st_size, mtime=s.st_mtime)
+        except OSError:
+            pass  # both failed: deleted meanwhile
+def natural(name):  # scan_2 before scan_10
+    return [int(x) if i % 2 else x for i, x in enumerate(re.split("([0-9]+)", name.lower()))]
 try:
     st = os.stat(path)
     if stat.S_ISDIR(st.st_mode):
-        found = sorted(os.scandir(path), key=lambda e: (not e.is_dir(), e.name.lower()))
-        out.update(total=len(found), items=[])
-        for e in found[:{FILES_MAX}]:
-            try:
-                s = e.stat()
-            except OSError:  # broken link
-                s = e.stat(follow_symlinks=False)
-            out["items"].append(dict(name=e.name, dir=e.is_dir(), size=s.st_size, mtime=s.st_mtime))
+        found = sorted(os.scandir(path), key=lambda e: natural(e.name))
+        out.update(total=len(found))
+        if sort in ("size", "mtime"):  # needs every entry's stat, which is slow over NFS in a huge folder
+            found = sorted(filter(None, map(meta, found)), key=lambda x: x[sort], reverse=desc)
+        else:
+            if desc:
+                found.reverse()
+            if sort == "type":
+                found.sort(key=lambda e: os.path.splitext(e.name)[1].lower(), reverse=desc)
+        if folders:
+            found.sort(key=lambda x: not (x["dir"] if isinstance(x, dict) else x.is_dir()))
+        out["items"] = [x for x in (e if isinstance(e, dict) else meta(e) for e in found[:{FILES_MAX}]) if x]
     elif stat.S_ISREG(st.st_mode):  # not a pipe or device: reading one can hang
         out.update(size=st.st_size, mtime=st.st_mtime)
         with open(path, "rb") as f:
@@ -959,19 +983,22 @@ SANDBOX = {"Content-Security-Policy": "sandbox allow-scripts"}
 TEXT_MAX, RAW_MAX = 512 * 1024, 50 * 1024 * 1024
 
 
-def remote_file(target, path, limit=0):
-    """(info, first `limit` bytes) of a path on one of config's "remotes", read-only. info: {"path"} plus "items" and
-    "total" (folder), "size" and "mtime" (file) or "error". Raises ValueError when the host can't be asked."""
-    if target not in config().get("remotes", []):
+def remote_ssh(target, new=False):
+    """The ssh command for one of config's "remotes". Raises ValueError when it isn't one, or needs a gateway login first."""
+    if not new and target not in config().get("remotes", []):
         raise ValueError("Unknown host")
     if gateway_needed(target):
         raise ValueError(f"Log in to {gateway()} first (the pill in the Task Manager header).")
     # one shared connection per host, kept 10 min, so each click doesn't pay for a new login
-    ssh = ["ssh", "-x", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15",
-           "-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/sc-%C", "-o", "ControlPersist=600"]
+    return ["ssh", "-x", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15",
+            "-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/sc-%C", "-o", "ControlPersist=600", target]
+
+
+def remote_run(target, script):
+    """Runs a Python script on the host -> (the JSON on its first output line, the bytes after it)."""
+    ssh = remote_ssh(target)
     try:
-        r = subprocess.run(ssh + [target, "python3 -"], capture_output=True, timeout=90,
-                           input=f"path, limit = {ascii(path)}, {int(limit)}\n{REMOTE_FILES}".encode())
+        r = subprocess.run(ssh + ["python3 -"], capture_output=True, timeout=90, input=script.encode())
         head, _, data = r.stdout.partition(b"\n")
         return json.loads(head), data
     except subprocess.TimeoutExpired:
@@ -980,16 +1007,418 @@ def remote_file(target, path, limit=0):
         raise ValueError(r.stderr.decode("utf-8", "replace").strip()[-300:] or "Could not read from the host.")
 
 
-def remote_view(target, path):
-    """What the Files page shows for a path: remote_file()'s info, plus "kind" (image, pdf, html, text, binary) and "text"."""
+hooks_port = 0  # where tunnel() leads; 0 until the server is up
+
+
+def check_target(target):
+    if not re.fullmatch(r"\w[\w.-]*@\w[\w.-]*", target, re.A):  # it goes on an ssh command line, and into a shell
+        raise ValueError("Type it as username@computer, for example me@gpu1.lab.gov")
+
+
+def setup_login(target):
+    """Opens Terminal to let this Mac's SSH key into an account: ssh-copy-id asks for the password there, once."""
+    check_target(target)
+    osa(f"""tell application "Terminal"\nactivate\ndo script "ssh-copy-id {target} && echo 'Done. Go back to Survey Corps and click Try again.' || echo 'That did not work (the reason is above).'"\nend tell""")
+
+
+def add_remote(target):
+    """Adds "user@computer" to "remotes", once a login without a password works there and it has what Remote Files needs.
+    Returns {}, or {"error", "setup": True} when setup_login() could fix it."""
+    check_target(target)
+    if target in config().get("remotes", []):
+        raise ValueError("That one is already in the list.")
+    try:
+        r = subprocess.run(remote_ssh(target, new=True) + ["python3 -c 'import shutil;print(shutil.which(\"tar\"))'"],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=40)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"{target} took too long to answer.")
+    err = r.stderr.strip()[-300:]
+    if r.returncode == 255:
+        hint = ("Its identity is not the one this Mac remembers. Ask whoever runs it whether it was reinstalled before you trust it."
+                if "IDENTIFICATION HAS CHANGED" in r.stderr else
+                "" if "Host key verification failed" in err or "Permission denied" in err else  # new to this Mac, or no key there
+                "Check the name, and that you are on VPN if it needs it.")
+        if not hint:
+            return {"setup": True, "error": f"{target} does not let this Mac in without a password yet."}
+        raise ValueError(f"Could not log in to {target}.\n\n{hint}\n\n{err}")
+    if r.returncode or not r.stdout.strip().endswith("tar"):
+        raise ValueError(f"{target} answers, but needs python3 and tar.\n\n{err}")
+    with config_lock:
+        cfg = config()
+        if target not in cfg.setdefault("remotes", []):
+            cfg["remotes"].append(target)
+        tmp = CONFIG.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cfg, indent=1, ensure_ascii=False))
+        tmp.replace(CONFIG)
+    if hooks_port:
+        threading.Thread(target=tunnel, args=(target, hooks_port), daemon=True).start()
+    return {}
+
+
+def remote_file(target, path, limit=0, sort="name", desc=False, folders=True):
+    """(info, first `limit` bytes) of a path on a host. info: {"path"} plus "items" and "total" (folder), "size" and
+    "mtime" (file) or "error"."""
+    return remote_run(target, f"path, limit, sort, desc, folders = {ascii(path)}, {int(limit)}, {ascii(sort)}, "
+                              f"{bool(desc)}, {bool(folders)}\n{REMOTE_FILES}")
+
+
+def remote_view(target, path, **order):
+    """What the Files page shows for a path: remote_file()'s info, plus "kind" (image, pdf, html, text, binary), "text",
+    and "edit" when the text can be edited and saved without changing anything else in the file."""
     ctype = PREVIEW.get(os.path.splitext(path)[1].lower())
-    info, data = remote_file(target, path, 0 if ctype and ctype != HTML else TEXT_MAX)
-    if "size" in info:
+    info, data = remote_file(target, path, 0 if ctype and ctype != HTML else TEXT_MAX, **order)
+    if "size" in info and "error" not in info:
         info["kind"] = "pdf" if ctype == "application/pdf" else "html" if ctype == HTML else "image" if ctype else "binary" if b"\0" in data else "text"
+        info["cut"] = info["size"] > (RAW_MAX if ctype else TEXT_MAX)
         if info["kind"] in ("text", "html"):
             info["text"] = data.decode("utf-8", "replace")
-        info["cut"] = info["size"] > (RAW_MAX if ctype else TEXT_MAX)
+            crlf = data.count(b"\r\n")
+            info["crlf"] = crlf > 0
+            # not UTF-8, or mixed line endings (a text box only has \n): saving would rewrite bytes nobody touched
+            info["edit"] = (info["size"] == len(data) and info["text"].encode() == data
+                            and data.count(b"\r") == crlf and crlf in (0, data.count(b"\n")))
     return info
+
+
+# Runs on the host after "a = json.loads(...)": one change, as {"op", "path", ...}. Nothing here overwrites or deletes for good.
+REMOTE_OPS = r"""
+import errno, os, shutil, sys, tempfile, time, urllib.parse
+full = lambda p: os.path.abspath(os.path.expanduser(p))
+def trash(p):  # the desktop's own Trash (freedesktop.org spec), so its file manager can put things back
+    home = os.path.expanduser("~")
+    if (os.path.realpath(home) + "/").startswith(os.path.realpath(p).rstrip("/") + "/"):
+        raise OSError(1, "Not moving your home folder to the Trash")
+    T = os.path.join(os.environ.get("XDG_DATA_HOME") or home + "/.local/share", "Trash")
+    for d in ("files", "info"):
+        os.makedirs(os.path.join(T, d), mode=0o700, exist_ok=True)
+    name, n = os.path.basename(p), 1
+    while True:
+        info = os.path.join(T, "info", name + ".trashinfo")
+        try:
+            with open(info, "x") as f:
+                f.write("[Trash Info]\nPath=%s\nDeletionDate=%s\n" % (urllib.parse.quote(p), time.strftime("%Y-%m-%dT%H:%M:%S")))
+        except FileExistsError:
+            n += 1
+            name = "%s.%d" % (os.path.basename(p), n)
+            continue
+        try:
+            if os.path.lexists(os.path.join(T, "files", name)):
+                raise OSError(errno.EEXIST, "The Trash has a leftover file of that name")
+            return os.rename(p, os.path.join(T, "files", name))
+        except OSError as e:
+            os.unlink(info)
+            if e.errno == errno.EXDEV:
+                raise OSError(e.errno, "It is on another disk than the Trash, so it was left alone. Delete it in a terminal")
+            raise
+def save(p):
+    p = os.path.realpath(p)  # a link keeps pointing at the file
+    st = os.stat(p)
+    if a["mtime"] not in (None, st.st_mtime):  # None: overwrite anyway
+        return dict(changed=True, error="It changed on the host since you opened it")
+    if not os.access(p, os.W_OK):
+        raise OSError(errno.EACCES, "The file is read-only")
+    fd, tmp = tempfile.mkstemp(prefix=".survey-", dir=os.path.dirname(p))  # written aside: a full disk can't cut the file short
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(a["text"].encode())
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chown(tmp, -1, st.st_gid)
+        except OSError:
+            pass
+        shutil.copymode(p, tmp)
+        os.replace(tmp, p)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    return dict(mtime=os.stat(p).st_mtime)
+def act():
+    op, p = a["op"], full(a["path"])
+    if op == "mkdir":
+        os.mkdir(p)
+    elif op == "new":
+        open(p, "x").close()
+    elif op == "rename":
+        to = full(a["to"])
+        if a["to"].endswith("/"):
+            to = os.path.join(to, os.path.basename(p))
+        if os.path.lexists(to):
+            raise OSError(errno.EEXIST, "There is already something at " + to)
+        os.rename(p, to)
+        return dict(path=to)
+    elif op == "trash":
+        for x in a["paths"]:
+            trash(full(x))
+    elif op == "save":
+        return save(p)
+    else:
+        raise ValueError("Unknown action")
+    return dict(path=p)
+try:
+    out = act()
+except OSError as e:
+    out = dict(error=e.strerror or str(e))
+except Exception as e:
+    out = dict(error=str(e))
+print(json.dumps(out))
+"""
+
+
+def remote_op(target, a):
+    """One change on a host (REMOTE_OPS) -> {"path" | "mtime"} or {"error"}."""
+    if a.get("op") == "save" and a.pop("crlf", False):
+        a["text"] = a["text"].replace("\n", "\r\n")
+    return remote_run(target, f"import json\na = json.loads({ascii(json.dumps(a))})\n{REMOTE_OPS}")[0]
+
+
+# Transfers: a tar stream over ssh, so folders, odd names and huge files all work the same way. Each lands in a hidden
+# folder first and is moved into place when complete: a broken transfer leaves nothing half-done, and nothing is overwritten.
+DOWNLOADS, STAGE = Path.home() / "Downloads", DATA / "incoming"
+TAR_ENV = {**os.environ, "COPYFILE_DISABLE": "1", "LC_ALL": "en_US.UTF-8"}  # no ._ files; the Mac app starts us without a locale
+jobs, jobs_lock, job_slots = {}, threading.Lock(), threading.Semaphore(2)  # id -> what the page shows; two run at a time
+job_procs = {}  # id -> its running processes, for Cancel
+
+
+def free(folder, name):
+    """A path in folder nothing has yet: "a 2.txt" when a.txt is taken."""
+    base, ext = os.path.splitext(name)
+    p, n = os.path.join(folder, name), 1
+    while os.path.lexists(p):
+        n += 1
+        p = os.path.join(folder, "%s %d%s" % (base, n, ext))
+    return p
+
+
+def tree_size(paths):
+    total = 0
+    for p in paths:
+        total += os.lstat(p).st_size if os.path.lexists(p) else 0
+        for d, _, files in os.walk(p):
+            for f in files:
+                try:
+                    total += os.lstat(os.path.join(d, f)).st_size
+                except OSError:
+                    pass
+    return total
+
+
+HELPERS = "import os\n" + inspect.getsource(free) + inspect.getsource(tree_size)  # needed on the host too
+TAR_OUT = """
+import os, sys
+os.chdir(folder)
+sys.stdout.write("%d\\n" % tree_size(names))
+sys.stdout.flush()
+os.execvp("tar", ["tar", "-cf", "-", "--"] + names)
+"""
+TAR_IN = """
+import json, os, shutil, sys, tarfile, tempfile
+class In:  # stdin, remembering its end: without the mark there, the upload was cut short
+    tail = b""
+    def read(self, n):
+        b = sys.stdin.buffer.read(n)
+        self.tail = (self.tail + b)[-len(mark):]
+        return b
+src, tmp = In(), None
+try:
+    folder = os.path.abspath(os.path.expanduser(folder))
+    if shutil.disk_usage(folder).free < total:
+        raise OSError(28, "Not enough space on the host")
+    tmp = tempfile.mkdtemp(prefix=".survey-upload-", dir=folder)
+    with tarfile.open(fileobj=src, mode="r|") as t:
+        t.extractall(tmp)
+    while src.read(65536):
+        pass
+    if src.tail != mark:
+        raise OSError(5, "The upload was cut short")
+    put = []
+    for n in sorted(os.listdir(tmp)):
+        to = free(folder, n)
+        os.rename(os.path.join(tmp, n), to)
+        put.append(to)
+    out = dict(put=put)
+except OSError as e:
+    out = dict(error=e.strerror or str(e))
+except Exception as e:
+    out = dict(error=str(e))
+finally:
+    if tmp:
+        shutil.rmtree(tmp, ignore_errors=True)
+print(json.dumps(out))
+"""
+
+
+def pump(job, src, dst):
+    """Copies one process's output into the next one's input, counting the bytes. False if the receiver stopped early."""
+    try:
+        while True:
+            b = src.stdout.read(1 << 18)
+            if not b:
+                return True
+            dst.stdin.write(b)
+            job["done"] += len(b)
+    except (BrokenPipeError, ConnectionError):
+        src.kill()
+        return False
+
+
+def job_start(job, *args, **kw):
+    """Popen for a transfer; its errors go to a file (a pipe nobody reads could fill up and hang it)."""
+    err = tempfile.TemporaryFile()
+    p = subprocess.Popen(*args, **kw, stderr=err)
+    p.errors = lambda: (err.seek(0), err.read().decode("utf-8", "replace").strip()[-300:])[1]
+    job_procs[job["id"]].append(p)
+    if job["state"] == "cancelled":  # Cancel came between two starts
+        p.kill()
+    return p
+
+
+def download(job, folder, names):
+    """Files or folders out of one remote folder, into ~/Downloads."""
+    tmp = STAGE / job["id"]
+    tmp.mkdir(parents=True)
+    try:
+        src = job_start(job, remote_ssh(job["host"]) + ["python3 -"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        src.stdin.write(f"folder, names = {ascii(folder)}, {ascii(names)}\n{HELPERS}{TAR_OUT}".encode())
+        src.stdin.close()
+        head = src.stdout.readline()
+        if not head.strip().isdigit():
+            src.wait()
+            raise ValueError(src.errors() or "Could not read from the host.")
+        job["total"] = int(head)
+        if job["total"] > shutil.disk_usage(tmp).free:
+            src.kill()
+            raise ValueError("Not enough space on this Mac.")
+        dst = job_start(job, ["/usr/bin/tar", "-xf", "-", "-C", str(tmp)], stdin=subprocess.PIPE, env=TAR_ENV)
+        ok = pump(job, src, dst)
+        try:
+            dst.stdin.close()
+        except OSError:
+            ok = False
+        if dst.wait() or not ok:
+            raise ValueError(dst.errors() or "Could not write the files.")
+        got = sorted(os.listdir(tmp))
+        if src.wait() in (255,) or src.returncode < 0 or not got:
+            raise ValueError(src.errors() or "The connection was lost.")
+        if src.returncode:  # tar skipped something (unreadable, or changing while read): keep the rest, and say so
+            job["note"] = src.errors() or "Some files could not be read."
+        if job["state"] == "cancelled":
+            return
+        DOWNLOADS.mkdir(exist_ok=True)
+        for n in got:
+            job["path"] = free(str(DOWNLOADS), n)
+            shutil.move(str(tmp / n), job["path"])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def upload(job, folder, paths):
+    """Local files or folders (all from one folder) into a remote folder."""
+    job["total"] = tree_size(paths)
+    mark = uuid.uuid4().hex.encode()
+    script = f"folder, total, mark = {ascii(folder)}, {job['total']}, {mark}\n{HELPERS}{TAR_IN}"
+    # stdin carries the files, so the script goes on the command line; base64, as the login shell there could be any
+    cmd = "python3 -c 'import base64;exec(base64.b64decode(\"" + base64.b64encode(script.encode()).decode() + "\"))'"
+    dst = job_start(job, remote_ssh(job["host"]) + [cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    src = job_start(job, ["/usr/bin/tar", "--no-xattrs", "--no-mac-metadata", "--exclude", ".DS_Store", "-cf", "-",
+                          "-C", os.path.dirname(paths[0]), *["./" + os.path.basename(p) for p in paths]],
+                    stdout=subprocess.PIPE, env=TAR_ENV)
+    ok = pump(job, src, dst)
+    try:
+        if src.wait() == 0 and ok and job["state"] != "cancelled":
+            dst.stdin.write(mark)
+        dst.stdin.close()
+    except OSError:
+        pass
+    reply = dst.stdout.read()
+    dst.wait()
+    if ok and src.returncode:
+        raise ValueError(src.errors() or "Could not read the files on this Mac.")
+    try:
+        out = json.loads(reply)
+    except ValueError:
+        raise ValueError(dst.errors() or "The connection was lost.")
+    if out.get("error"):
+        raise ValueError(out["error"])
+
+
+def transfer(kind, host, folder, paths):
+    """Starts a download (paths on the host -> ~/Downloads) or an upload (paths on this Mac -> folder there), one job
+    per source folder; the page follows them through /api/files/jobs."""
+    remote_ssh(host)  # fail now if the host can't be used
+    groups = {}
+    for p in paths:
+        p = p.rstrip("/") or "/"
+        if not p.startswith("/") or p == "/":
+            raise ValueError("Needs full paths")
+        if kind == "upload" and not os.path.lexists(p):
+            raise ValueError(f"Not found: {p}")
+        groups.setdefault(os.path.dirname(p), []).append(p)
+    if not groups:
+        raise ValueError("Nothing to transfer")
+    for parent, ps in groups.items():
+        name = os.path.basename(ps[0]) + (f" and {len(ps) - 1} more" if len(ps) > 1 else "")
+        job = {"id": uuid.uuid4().hex, "kind": kind, "host": host, "name": name, "folder": folder, "state": "waiting",
+               "done": 0, "total": 0, "error": "", "note": "", "path": ""}
+        with jobs_lock:
+            jobs[job["id"]], job_procs[job["id"]] = job, []
+            for old in [k for k, j in jobs.items() if j["state"] not in ("waiting", "running")][:-20]:
+                jobs.pop(old), job_procs.pop(old, None)
+        args = (parent, [os.path.basename(p) for p in ps]) if kind == "download" else (folder, ps)
+        threading.Thread(target=run_job, args=(job, download if kind == "download" else upload, args), daemon=True).start()
+
+
+def run_job(job, work, args):
+    with job_slots:
+        try:
+            with jobs_lock:
+                if job["state"] == "waiting":
+                    job["state"] = "running"
+            if job["state"] == "running":
+                work(job, *args)
+                if job["state"] == "running":
+                    job["state"] = "done"
+        except Exception as e:
+            if job["state"] != "cancelled":
+                job.update(state="failed", error=str(e) or type(e).__name__)
+        finally:
+            for p in job_procs.get(job["id"], []):
+                if p.poll() is None:
+                    p.kill()
+            job_procs.pop(job["id"], None)
+
+
+def cancel_job(jid):
+    job = jobs.get(jid)
+    if job and job["state"] in ("waiting", "running"):
+        with jobs_lock:
+            job["state"] = "cancelled"
+        for p in list(job_procs.get(jid, [])):
+            p.kill()
+
+
+def files_post(a):
+    """The Files page's changes: transfers here, everything else on the host."""
+    op, host = a.get("op"), a.get("host", "")
+    if op in ("download", "upload"):
+        transfer(op, host, a.get("folder", ""), a["paths"])
+    elif op == "add":
+        return add_remote(str(a.get("target", "")).strip())
+    elif op == "setup":
+        setup_login(str(a.get("target", "")))
+    elif op == "cancel":
+        cancel_job(a.get("id"))
+    elif op == "clear":
+        with jobs_lock:
+            for k in [k for k, j in jobs.items() if j["state"] not in ("waiting", "running")]:
+                jobs.pop(k)
+    elif op == "reveal":
+        p = jobs.get(a.get("id"), {}).get("path")
+        if p:
+            subprocess.run(["open", "-R", p])
+    else:
+        return remote_op(host, {k: v for k, v in a.items() if k != "host"})
+    return {}
 
 
 def cache_expiry(transcript):
@@ -1068,7 +1497,7 @@ def alive(pid):
 def row(now, tool, where, state, age, open_, host, cwd, sid="", until=0):
     """One session for Levi. host: "user@host" if remote; until: when its prompt cache runs out (shown when idle)."""
     return {"tool": tool, "where": where, "state": state, "mins": int(age) // 60, "open": open_,
-            "host": host.split("@")[-1].split(".")[0], "dir": cwd,
+            "host": host_label(host) if host else "", "dir": cwd,
             **({"cache": max(0, int(until - now)) // 60, "id": sid, "until": until}
                if until and state != "working" else {})}
 
@@ -1150,9 +1579,9 @@ def agents_loop():
         time.sleep(30)
 
 
-def tunnel(target):
+def tunnel(target, port):
     """Keeps /tmp/survey-corps-<user>.sock on an SSH host (config "remotes": ["user@host", ...]) forwarded to this
-    server, so Claude Code hooks there can report (hooks/README). A Unix socket, mode 0600: other users on a shared
+    server's Hooks port, so Claude Code hooks there can report (hooks/README). A Unix socket, mode 0600: other users on a shared
     machine can't reach this server, as they could a forwarded TCP port. Retries each minute (off VPN, asleep)."""
     ssh = ["ssh", "-x", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
     while True:
@@ -1166,7 +1595,7 @@ def tunnel(target):
         if r.returncode == 0 and user:
             # `cat` on our stdin, not -N: if this server dies, the pipe closes and the tunnel ends with it
             subprocess.Popen(ssh + ["-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30",
-                                    "-R", f"/tmp/survey-corps-{user}.sock:127.0.0.1:{PORT}", target, "cat >/dev/null"],
+                                    "-R", f"/tmp/survey-corps-{user}.sock:127.0.0.1:{port}", target, "cat >/dev/null"],
                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).wait()
         time.sleep(60)
 
@@ -1197,14 +1626,22 @@ def gateway_state():
 
 
 def gateway_needed(target):
-    """True when target's ~/.ssh/config route (Match exec included, e.g. "off VPN") jumps through the Settings gateway
-    and no gateway login is up. Background ssh must then skip: BatchMode isn't passed on to the jump's own ssh, so
+    """True when target's ~/.ssh/config route (Match exec included, e.g. "off VPN") jumps through the Settings gateway,
+    directly or on the way to another jump host, and no gateway login is up. Background ssh must then skip: BatchMode isn't passed on to the jump's own ssh, so
     each try fails a password/2FA login on the gateway (empty answers), enough of them to risk a lockout."""
     g = gateway()
     if not g or gateway_state() == "on":
         return False
-    cfg = subprocess.run(["ssh", "-G", target], capture_output=True, text=True, timeout=30).stdout
-    return bool(re.search(rf"^proxyjump (\S+,)?([^\s,@]+@)?{re.escape(g)}(:\d+)?(,|$)", cfg, re.M | re.I))
+    for _ in range(5):  # a jump host can have a jump of its own; 5: a config that loops
+        cfg = subprocess.run(["ssh", "-G", target], capture_output=True, text=True, timeout=30).stdout
+        m = re.search(r"^proxyjump (\S+)", cfg, re.M | re.I)
+        if not m:
+            return False
+        hops = [re.sub(r":\d+$", "", h) for h in m[1].split(",")]
+        if any(h.lower() == g.lower() or h.lower().endswith("@" + g.lower()) for h in hops):
+            return True
+        target = hops[0]  # the one ssh connects to first, by that host's own route
+    return False
 
 
 def gateway_switch(on):
@@ -2310,17 +2747,20 @@ class H(BaseHTTPRequestHandler):
             self.reply(200, LEVI_PAGE.encode(), "text/html; charset=utf-8")
         elif self.path == "/files":
             self.reply(200, FILES_PAGE.encode(), "text/html; charset=utf-8")
+        elif self.path == "/api/files/jobs":
+            with jobs_lock:
+                self.reply(200, json.dumps(list(jobs.values())[::-1]).encode())
         elif self.path == "/api/remotes":
-            self.reply(200, json.dumps(config().get("remotes", [])).encode())
+            self.reply(200, json.dumps([{"host": r, "label": host_label(r)} for r in config().get("remotes", [])]).encode())
         elif urlparse(self.path).path in ("/api/files", "/api/files/raw"):  # ?host=user@host&path=/...; raw: an image, PDF or HTML
-            if self.headers.get("Host") != urlparse(ORIGIN).netloc:  # a website whose DNS points here, or a remote's tunnel
+            if self.headers.get("Host") != urlparse(ORIGIN).netloc:  # a website whose DNS points here
                 return self.reply(403)
             u = urlparse(self.path)
             q = {k: v[0] for k, v in parse_qs(u.query).items()}
             host, path = q.get("host", ""), q.get("path", "")
             try:
                 if u.path == "/api/files":
-                    return self.reply(200, json.dumps(remote_view(host, path)).encode())
+                    return self.reply(200, json.dumps(remote_view(host, path, sort=q.get("sort", "name"), desc="desc" in q, folders="folders" in q)).encode())
                 ctype = PREVIEW.get(os.path.splitext(path)[1].lower())
                 info, data = remote_file(host, path, RAW_MAX) if ctype else ({}, b"")
                 self.reply(200, data, ctype, SANDBOX if ctype == HTML else {}) if "size" in info and "error" not in info else self.reply(404)
@@ -2367,6 +2807,13 @@ class H(BaseHTTPRequestHandler):
             except (ValueError, AttributeError):  # not JSON / not an object / bad pid
                 return self.reply(400)
             return self.reply(200)
+        if u.path == "/api/files":  # {"op", "host", ...}: files_post()
+            if self.headers.get("Host") != urlparse(ORIGIN).netloc:
+                return self.reply(403)
+            try:
+                return self.reply(200, json.dumps(files_post(json.loads(raw))).encode())
+            except (ValueError, KeyError, TypeError) as e:
+                return self.reply(502, json.dumps({"error": str(e)}).encode())
         if u.path == "/api/scout/channel":  # {"q": "@handle" | link | id} -> {"line": "UC... name"}
             try:
                 return self.reply(200, json.dumps({"line": channel(json.loads(raw or b"{}").get("q") or "")}).encode())
@@ -2670,6 +3117,16 @@ class H(BaseHTTPRequestHandler):
 
     def log_message(self, *a):
         pass
+
+
+class Hooks(H):
+    """What remote hosts reach through tunnel(): reporting a session, and nothing else. The full app would hand a
+    compromised host your tasks and emails, and any file on this Mac (Upload)."""
+    def do_GET(self):
+        self.reply(404)
+
+    def do_POST(self):
+        super().do_POST() if urlparse(self.path).path == "/api/agent" else self.reply(404)
 
 
 PAGE = r"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>Task Manager</title>
@@ -3658,7 +4115,7 @@ details summary{cursor:pointer;color:var(--muted);font-size:12.5px;margin:12px 0
 .empty{text-align:center;color:var(--muted);padding:60px 0;font-size:15px}
 #files{margin-left:auto}#files,h3 a{color:var(--accent);text-decoration:none;font-weight:400;white-space:nowrap}h3 a{font-size:12px}
 </style>
-<header><div class=top><h1>Coding Sessions</h1><span id=stats></span><a id=files href=/files hidden>Remote files</a></div>
+<header><div class=top><h1>Coding Sessions</h1><span id=stats></span><a id=files href=/files>Remote files</a></div>
 <div class=bar><input id=q placeholder="Search sessions" autocomplete=off>
 <div class=seg><button data-f=active class=on>Active</button><button data-f=all>All</button></div></div></header>
 <main id=list></main>
@@ -3681,7 +4138,7 @@ const card = a => `<a class="c ${a.state}" ${a.open ? `href="${esc(a.open)}" tar
 function byFolder(list) {
   const g = {}
   for (const a of list) (g[a.dir || "?"] ??= []).push(a)
-  const host = list[0]?.host && remotes.find(r => r.split("@").pop().split(".")[0] == list[0].host)
+  const host = list[0]?.host && remotes.find(r => r.label == list[0].host)?.host
   const files = dir => host && dir ? `<a href="/files#${esc(new URLSearchParams({host, path: dir}))}">Files</a>` : ""
   return Object.entries(g).map(([dir, l]) =>
     `<h3>${esc(dir.split("/").filter(Boolean).pop() || dir)}<span><bdi>${esc(dir)}</bdi></span>${files(dir)}</h3>${l.map(card).join("")}`).join("")
@@ -3710,7 +4167,7 @@ document.querySelectorAll(".seg button").forEach(b => b.onclick = () => {
   filter = b.dataset.f; document.querySelectorAll(".seg button").forEach(x => x.classList.toggle("on", x == b)); render()
 })
 async function load() { try { rows = await (await fetch("/api/agents")).json(); render() } catch (e) {} }
-fetch("/api/remotes").then(r => r.json()).then(r => { remotes = r; document.getElementById("files").hidden = !r.length; render() })
+fetch("/api/remotes").then(r => r.json()).then(r => { remotes = r; render() })
 load(); setInterval(load, 5000)
 setInterval(() => document.querySelector(".cache") && render(), 1000)  // live countdowns
 </script>"""
@@ -3718,32 +4175,47 @@ setInterval(() => document.querySelector(".cache") && render(), 1000)  // live c
 
 FILES_PAGE = r"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>Remote Files</title>
 <style>
-:root{color-scheme:light dark;--bg:#f5f5f7;--card:#fff;--text:#1d1d1f;--muted:#6e6e73;--line:#e2e2e7;--hover:#f0f0f4;--accent:#0a84ff;--red:#d70015}
+:root{color-scheme:light dark;--bg:#f5f5f7;--card:#fff;--text:#1d1d1f;--muted:#6e6e73;--line:#e2e2e7;--hover:#ebebf0;--accent:#0a84ff;--red:#d70015}
 @media (prefers-color-scheme:dark){:root{--bg:#1c1c1e;--card:#2a2a2d;--text:#f2f2f7;--muted:#98989f;--line:#3a3a3d;--hover:#323236;--red:#ff6961}}
 *{box-sizing:border-box}[hidden]{display:none!important}
 body{font:13.5px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;margin:0;background:var(--bg);color:var(--text)}
+body.over{outline:3px solid var(--accent);outline-offset:-3px}
 button,input,select{font:inherit;color:inherit}a{color:var(--accent);text-decoration:none}
+button{background:var(--card);border:1px solid var(--line);border-radius:7px;padding:3px 10px;cursor:pointer}button:hover{background:var(--hover)}
+button.go{background:var(--accent);border-color:var(--accent);color:#fff}
 header{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 85%,transparent);backdrop-filter:blur(12px);
-  padding:14px 20px 10px;border-bottom:1px solid var(--line)}
+  padding:14px 20px 0;border-bottom:1px solid var(--line)}
 .top{display:flex;align-items:baseline;gap:10px;margin-bottom:10px}h1{font-size:20px;margin:0;flex:1}
-.bar{display:flex;gap:8px;align-items:center}
+.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .bar input:not([type]),select{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 10px}
-.bar input:not([type]){flex:1;min-width:80px}.bar label{color:var(--muted);white-space:nowrap}
-#crumbs{margin-top:10px;overflow-wrap:anywhere}
-main{padding:10px 20px 40px}main.busy{opacity:.5}
-.f{display:flex;gap:10px;padding:6px 10px;border-radius:7px;color:inherit}.f:hover{background:var(--hover)}
-.f b{flex:1;min-width:0;font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.f.d b{font-weight:600}
-.f span{flex:none;width:80px;text-align:right;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}.f span+span{width:130px}
+.bar input:not([type]){flex:1;min-width:160px}.bar label{color:var(--muted);white-space:nowrap}
+#crumbs{margin:10px 0;overflow-wrap:anywhere}#tools{margin-bottom:10px;min-height:28px}#tools span{color:var(--muted)}
+#setup{margin-top:10px;padding:8px 10px;background:var(--card);border:1px solid var(--accent);border-radius:8px}#setup span{flex:1;min-width:200px}
+.cols,.f{display:grid;grid-template-columns:20px minmax(0,1fr) 64px 76px 140px;gap:10px;align-items:center;padding:5px 10px}
+.cols{padding-bottom:6px}.cols button{border:0;background:none;padding:0;color:var(--muted);font-size:12px;text-align:right;white-space:nowrap}
+.cols button:nth-of-type(1){text-align:left}.cols button.on{color:var(--text);font-weight:600}
+main{padding:8px 20px 40px}main.busy{opacity:.5}
+.f{border-radius:7px}.f:hover{background:var(--hover)}.f.sel{background:color-mix(in srgb,var(--accent) 16%,transparent)}
+.f a{color:inherit;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.f.d a{font-weight:600}
+.f span{text-align:right;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.f input,.cols input{margin:0}
 .note{color:var(--muted);margin:4px 10px 10px}.err{color:var(--red)}
-pre{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;margin:0;overflow:auto;font:12px/1.5 ui-monospace,Menlo,monospace;tab-size:4}
-img{max-width:100%;background:#fff;border:1px solid var(--line)}iframe{width:100%;height:calc(100vh - 190px);border:1px solid var(--line)}
+pre,textarea{background:var(--card);color:inherit;border:1px solid var(--line);border-radius:10px;padding:12px;margin:0;font:12px/1.5 ui-monospace,Menlo,monospace;tab-size:4}
+pre{overflow:auto}textarea{display:block;width:100%;height:calc(100vh - 215px);resize:vertical;white-space:pre;overflow:auto;outline:none}
+textarea:focus{border-color:var(--accent)}
+img{max-width:100%;background:#fff;border:1px solid var(--line)}iframe{width:100%;height:calc(100vh - 215px);border:1px solid var(--line)}
+#jobs{position:sticky;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:8px 20px;max-height:40vh;overflow:auto}
+.j{display:flex;gap:10px;align-items:center;padding:3px 0}.j b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:0 1 auto}
+.j span{color:var(--muted);font-size:12px;flex:1;min-width:80px}.j progress{width:120px;flex:none}
 </style>
-<header><div class=top><h1>Remote Files</h1><a id=code target=_blank hidden>Open in VS Code</a><a href=/levi>Coding sessions</a></div>
+<header><div class=top><h1>Remote Files</h1><a href=/levi>Coding sessions</a></div>
 <div class=bar><select id=host aria-label=Host></select><input id=q placeholder="Filter, or type a path and press Enter" autocomplete=off spellcheck=false>
-<select id=sort aria-label=Sort><option value=name>Name</option><option value=mtime>Newest</option><option value=size>Largest</option></select>
-<label><input type=checkbox id=dots> Hidden</label></div>
-<div id=crumbs></div></header>
+<label><input type=checkbox id=folders checked> Folders first</label><label><input type=checkbox id=dots> Hidden</label></div>
+<div id=setup class=bar hidden><span></span><button class=go>Try again</button><button>Cancel</button></div>
+<div id=crumbs></div><div class=bar id=tools></div>
+<div class=cols id=cols hidden><input type=checkbox id=all aria-label="Select all"><button data-s=name>Name</button><button data-s=type>Type</button><button data-s=size>Size</button><button data-s=mtime>Modified</button></div></header>
 <main id=list></main>
+<div id=jobs hidden></div>
 <script>
 const $ = id => document.getElementById(id)
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c])
@@ -3751,33 +4223,171 @@ const size = n => { let i = 0; while (n >= 1000 && i < 4) { n /= 1000; i++ } ret
 const when = t => new Date(t * 1000).toLocaleString([], {year: "2-digit", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"})
 const link = path => "#" + new URLSearchParams({host: $("host").value, path})  // the place is in the hash, so Back works
 const join = (dir, name) => dir.replace(/\/$/, "") + "/" + name
-let cur = null, turn = 0
+const up = p => p.replace(/\/[^/]*$/, "") || "/", base = p => p.split("/").pop()
+const ext = n => /[^.]\.([^.]+)$/.exec(n)?.[1].toLowerCase() || ""
+const post = async a => {
+  try { return await (await fetch("/api/files", {method: "POST", body: JSON.stringify({host: $("host").value, ...a})})).json() }
+  catch (e) { return {error: "Survey Corps is not running."} }
+}
+let cur = null, file = null, sel = new Set(), last = null, turn = 0, here = location.hash, dirty = false
+let order = {sort: "name", desc: false, folders: true, dots: false}
+try { Object.assign(order, JSON.parse(localStorage.files || "{}")) } catch (e) {}
+$("folders").checked = order.folders; $("dots").checked = order.dots
+
+// --- folder ---
+function shown() {
+  const q = $("q").value.toLowerCase(), isPath = /^[~/]/.test(q), sign = order.desc ? -1 : 1
+  const name = (a, b) => a.name.localeCompare(b.name, undefined, {numeric: true, sensitivity: "base"})
+  const by = {name, type: (a, b) => ext(a.name).localeCompare(ext(b.name)), size: (a, b) => a.size - b.size, mtime: (a, b) => a.mtime - b.mtime}[order.sort]
+  return cur.items.filter(x => (order.dots || x.name[0] != ".") && (isPath || x.name.toLowerCase().includes(q)))
+    .sort((a, b) => (order.folders && b.dir - a.dir) || sign * by(a, b) || name(a, b))
+}
 function render() {
   if (!cur) return
-  const q = $("q").value.toLowerCase(), by = $("sort").value, isPath = /^[~/]/.test(q)
-  const items = cur.items.filter(x => ($("dots").checked || x.name[0] != ".") && (isPath || x.name.toLowerCase().includes(q)))
-  if (by != "name") items.sort((a, b) => b.dir - a.dir || b[by] - a[by])
-  $("list").innerHTML = (cur.total > cur.items.length ? `<p class=note>Showing the first ${cur.items.length} of ${cur.total}, by name.</p>` : "") +
-    (items.map(x => `<a class="f ${x.dir ? "d" : ""}" href="${esc(link(join(cur.path, x.name)))}" title="${esc(x.name)}"><b>${x.dir ? "📁" : "📄"} ${esc(x.name)}</b>
-      <span>${x.dir ? "" : size(x.size)}</span><span>${when(x.mtime)}</span></a>`).join("") || `<p class=note>${cur.items.length ? "Nothing matches (hidden files are off unless ticked)." : "Empty folder"}</p>`)
+  const items = shown()
+  for (const n of sel) if (!items.some(x => x.name == n)) sel.delete(n)  // never act on something you can't see
+  document.querySelectorAll("#cols button").forEach(b => {
+    const on = b.dataset.s == order.sort
+    b.className = on ? "on" : ""; b.textContent = {name: "Name", type: "Type", size: "Size", mtime: "Modified"}[b.dataset.s] + (on ? order.desc ? " ↓" : " ↑" : "")
+  })
+  $("list").innerHTML = (cur.total > cur.items.length ? `<p class=note>Showing the first ${cur.items.length} of ${cur.total} in this order.</p>` : "") +
+    (items.map(x => `<div class="f ${x.dir ? "d" : ""} ${sel.has(x.name) ? "sel" : ""}"><input type=checkbox data-n="${esc(x.name)}" aria-label="Select ${esc(x.name)}" ${sel.has(x.name) ? "checked" : ""}>
+      <a href="${esc(link(join(cur.path, x.name)))}" title="${esc(x.name)}">${x.dir ? "📁" : "📄"} ${esc(x.name)}</a>
+      <span>${x.dir ? "" : esc(ext(x.name))}</span><span>${x.dir ? "" : size(x.size)}</span><span>${when(x.mtime)}</span></div>`).join("") || `<p class=note>${cur.items.length ? "Nothing matches (hidden files are off unless ticked)." : "Empty folder"}</p>`)
+  $("all").checked = items.length > 0 && sel.size == items.length
+  tools()
 }
+$("list").onclick = e => {
+  const n = e.target.dataset.n
+  if (n == null) return
+  const names = shown().map(x => x.name), on = e.target.checked, i = names.indexOf(n), j = e.shiftKey && last != null ? names.indexOf(last) : -1
+  for (const x of j < 0 ? [n] : names.slice(Math.min(i, j), Math.max(i, j) + 1)) on ? sel.add(x) : sel.delete(x)
+  last = n; render()
+}
+$("all").onclick = e => { sel = new Set(e.target.checked ? shown().map(x => x.name) : []); render() }
+function reorder(change) {
+  Object.assign(order, change); localStorage.files = JSON.stringify(order)
+  cur && cur.total > cur.items.length && !("dots" in change) ? go() : render()  // a part of a folder: the host has to sort it all
+}
+document.querySelectorAll("#cols button").forEach(b => b.onclick = () => {
+  const s = b.dataset.s  // newest and largest first, names and types from A
+  reorder({sort: s, desc: s == order.sort ? !order.desc : s == "size" || s == "mtime"})
+})
+$("folders").onchange = e => reorder({folders: e.target.checked})
+$("dots").onchange = e => reorder({dots: e.target.checked})
+
+// --- actions, on the ticked items or on the open file ---
+const picked = () => file ? [file.path] : [...sel].map(n => join(cur.path, n))
+const actions = {
+  "New folder": () => create("mkdir", "Name of the new folder"),
+  "New file": () => create("new", "Name of the new file"),
+  "Upload…": () => webkit.messageHandlers.upload.postMessage(""),
+  "Refresh": () => go(),
+  "Edit": edit,
+  "Download": async () => { fail(await post({op: "download", paths: picked()})); follow() },
+  "Rename or move": rename,
+  "Copy path": () => navigator.clipboard.writeText(picked().join("\n")),
+  "Move to Trash": async () => {
+    const p = picked()
+    if (!confirm(`Move ${p.length == 1 ? "“" + base(p[0]) + "”" : p.length + " items"} to the Trash on ${$("host").selectedOptions[0].text}?`)) return
+    const r = await post({op: "trash", path: p[0], paths: p})
+    fail(r); file && !r.error ? location.hash = link(up(file.path)) : go()
+  },
+  "Save": save,
+  "Cancel": () => { if (!dirty || confirm("Discard your changes?")) { dirty = false; go() } },
+}
+function tools(names) {
+  const n = sel.size
+  names ??= file ? [file.edit && "Edit", "Download", "Rename or move", "Copy path", "Move to Trash"]
+    : n ? ["Download", n == 1 && "Rename or move", "Copy path", "Move to Trash"]
+    : ["New folder", "New file", window.webkit?.messageHandlers?.upload && "Upload…", "Refresh"]
+  $("tools").innerHTML = (n && !file ? `<span>${n} selected</span>` : "") + names.filter(Boolean).map(x => `<button class="${x == "Save" ? "go" : ""}">${x}</button>`).join("")
+    + (names.includes("Upload…") ? "<span>or drop files here from Finder</span>" : "")
+  $("tools").querySelectorAll("button").forEach(b => b.onclick = () => actions[b.textContent]())
+}
+const fail = r => { if (r.error) alert(r.error); return !!r.error }
+async function create(op, ask) {
+  const name = prompt(ask)?.trim(), dir = cur.path
+  if (!name) return
+  const r = await post({op, path: join(dir, name)})
+  if (fail(r)) return
+  op == "new" ? location.hash = link(r.path) : go()
+}
+async function rename() {
+  const p = picked()[0], to = prompt("New name, or a full path to move it (end with / to move it into that folder)", base(p))?.trim()
+  if (!to || to == base(p)) return
+  const r = await post({op: "rename", path: p, to: /^[~/]/.test(to) ? to : join(up(p), to)})
+  if (!fail(r)) file ? location.hash = link(r.path) : go()
+}
+
+// --- editor ---
+function edit() {
+  $("list").innerHTML = "<textarea id=ed spellcheck=false aria-label=Contents></textarea>"
+  const t = $("ed"); t.value = file.text; t.focus(); t.setSelectionRange(0, 0); t.scrollTop = 0
+  t.oninput = () => { dirty = t.value != file.text }
+  t.onkeydown = e => {
+    if (e.key == "s" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save() }
+    if (e.key == "Tab" && !e.shiftKey) { e.preventDefault(); document.execCommand("insertText", false, "\t") }
+  }
+  tools(["Save", "Cancel"])
+}
+async function save() {
+  const t = $("ed"), text = t.value, send = mtime => post({op: "save", path: file.path, text, mtime, crlf: file.crlf})
+  t.readOnly = true
+  let r = await send(file.mtime)
+  if (r.changed && confirm("This file changed on the host since you opened it. Overwrite it with your version?")) r = await send(null)
+  t.readOnly = false
+  if (r.changed || fail(r)) return
+  dirty = false; go()
+}
+onbeforeunload = e => { if (dirty) e.preventDefault() }
+
+// --- transfers ---
+function upload(paths) {  // called by the Mac app: files dropped from Finder, or picked with Upload…
+  document.body.classList.remove("over")
+  if (!cur) return alert("Open a folder first, then drop the files there.")
+  if (paths.length) post({op: "upload", folder: cur.path, paths}).then(r => { fail(r); follow() })
+}
+let timer, landed = new Set()
+async function follow() {
+  clearTimeout(timer)
+  let jobs
+  try { jobs = await (await fetch("/api/files/jobs")).json() } catch (e) { return }
+  $("jobs").hidden = !jobs.length
+  const text = j => j.state == "running" ? `${size(j.done)}${j.total ? " of " + size(j.total) : ""}` : j.state == "failed" ? `<i class=err>${esc(j.error)}</i>`
+    : j.state != "done" ? j.state : (j.kind == "download" ? "in Downloads" : "in " + esc(j.folder)) + (j.note ? ` · <i class=err>incomplete: ${esc(j.note)}</i>` : "")
+  $("jobs").innerHTML = jobs.map(j => `<div class=j data-id="${j.id}">${j.kind == "download" ? "↓" : "↑"} <b title="${esc(j.name)}">${esc(j.name)}</b><span>${text(j)}</span>
+    ${j.state == "running" ? `<progress max=1 value=${Math.min(1, j.done / (j.total || 1))}></progress>` : ""}
+    ${/running|waiting/.test(j.state) ? "<button data-op=cancel>Cancel</button>" : j.path ? "<button data-op=reveal>Show in Finder</button>" : ""}</div>`).join("") +
+    (jobs.some(j => !/running|waiting/.test(j.state)) ? "<button data-op=clear>Clear finished</button>" : "")
+  const fresh = jobs.filter(j => j.kind == "upload" && j.state == "done" && !landed.has(j.id))
+  fresh.forEach(j => landed.add(j.id))
+  if (cur && !sel.size && fresh.some(j => j.host == $("host").value && j.folder == cur.path)) go()  // show what arrived
+  if (jobs.some(j => /running|waiting/.test(j.state))) timer = setTimeout(follow, 700)
+}
+$("jobs").onclick = async e => { const op = e.target.dataset.op; if (op) { await post({op, id: e.target.closest(".j")?.dataset.id}); follow() } }
+ondragover = e => { e.preventDefault(); if (cur) document.body.classList.add("over") }
+ondragleave = e => { if (!e.relatedTarget) document.body.classList.remove("over") }
+ondrop = e => { e.preventDefault(); document.body.classList.remove("over") }
+
+// --- open a place ---
 async function go() {
-  const h = new URLSearchParams(location.hash.slice(1)), me = ++turn
+  const h = new URLSearchParams(location.hash.slice(1)), me = ++turn, moved = here != location.hash
+  here = location.hash
   if ([...$("host").options].some(o => o.value == h.get("host"))) $("host").value = h.get("host")
-  const host = $("host").value, args = p => new URLSearchParams({host, path: p})
-  cur = null; $("q").value = ""; $("code").hidden = true; $("list").className = "busy"
+  const host = $("host").value, args = (p, more) => new URLSearchParams({host, path: p, ...more}), scroll = scrollY
+  if (moved) { $("q").value = ""; sel.clear(); last = null }
+  $("list").className = "busy"; $("tools").innerHTML = ""
   $("crumbs").textContent = "Loading " + (h.get("path") || "home folder") + "…"
   let d
-  try { d = await (await fetch("/api/files?" + args(h.get("path") || ""))).json() } catch (e) { d = {error: "Survey Corps is not running."} }
+  try { d = await (await fetch("/api/files?" + args(h.get("path") || "", {sort: order.sort, desc: order.desc ? 1 : "", folders: order.folders ? 1 : ""}))).json() } catch (e) { d = {error: "Survey Corps is not running."} }
   if (me != turn) return  // clicked on meanwhile
-  $("list").className = ""; scrollTo(0, 0)
+  cur = file = null; $("cols").hidden = true; $("list").className = ""
   const parts = (d.path || "").split("/").filter(Boolean)
   $("crumbs").innerHTML = d.path ? `<a href="${esc(link("/"))}">/</a> ` + parts.map((p, i) => `<a href="${esc(link("/" + parts.slice(0, i + 1).join("/")))}">${esc(p)}</a>`).join(" / ") : ""
   if (d.error) return $("list").innerHTML = `<p class="note err">${esc(d.error)}</p>`
-  // VS Code takes a path for a folder unless it ends in :line
-  $("code").href = `vscode://vscode-remote/ssh-remote+${host}${d.path.split("/").map(encodeURIComponent).join("/")}${d.items ? "" : ":1"}`
-  $("code").hidden = false
-  if (d.items) { cur = d; return render() }
+  if (d.items) { cur = d; $("cols").hidden = false; render(); return scrollTo(0, moved ? 0 : scroll) }
+  file = d; tools(); scrollTo(0, 0)
   const raw = esc("/api/files/raw?" + args(d.path)), big = d.cut && d.kind != "text" && d.kind != "binary"
   const src = d.kind == "html" && !big, part = d.size > 512 * 1024 ? " · showing the first 512 KB" : ""
   $("list").innerHTML = `<p class=note>${size(d.size)} · ${when(d.mtime)}${d.kind == "text" ? part : ""}${src ? " · <a href=# id=src>Show source</a>" : ""}</p>` +
@@ -3791,13 +4401,53 @@ async function go() {
     e.target.textContent = pre.hidden ? "Show source" : "Show page" + part
   }
 }
-$("host").onchange = () => { location.hash = link("") }
-$("q").oninput = $("sort").onchange = $("dots").onchange = render
+async function addHost() {
+  const target = prompt("Computer to add, as username@computer")?.trim()
+  if (target) tryHost(target)
+}
+async function tryHost(target, again) {
+  const at = $("crumbs").innerHTML, me = turn
+  $("host").disabled = true; $("crumbs").textContent = `Connecting to ${target}…`
+  const r = await post({op: "add", target})
+  $("host").disabled = false
+  if (me == turn) $("crumbs").innerHTML = at
+  if (r.setup && again) return alert(r.error + "\n\nCheck that Terminal said Done. If it did, that computer may not allow SSH keys.")
+  if (r.setup) {
+    if (!confirm(r.error + "\n\nSet that up now? Terminal opens and asks for that account's password, once. Survey Corps never sees it.")) return
+    if (fail(await post({op: "setup", target}))) return
+    const [text, retry, cancel] = $("setup").children
+    text.textContent = `Enter the password for ${target} in Terminal (answer yes if it asks about a new computer). When it says Done:`
+    retry.onclick = () => tryHost(target, true); cancel.onclick = () => { $("setup").hidden = true }
+    return $("setup").hidden = false
+  }
+  if (fail(r)) return
+  $("setup").hidden = true
+  await hosts()
+  location.hash = new URLSearchParams({host: target, path: ""})
+}
+$("host").onchange = e => {
+  if (!e.target.value) { e.target.value = new URLSearchParams(here.slice(1)).get("host") || e.target.options[0].value; return addHost() }
+  const to = e.target.value, was = new URLSearchParams(here.slice(1)).get("host")
+  if (dirty && !confirm("Discard your changes?")) { e.target.value = was || e.target.options[0].value; return }
+  dirty = false; e.target.value = to; location.hash = link("")
+}
+$("q").oninput = render
 $("q").onkeydown = e => { if (e.key == "Enter" && /^[~/]/.test(e.target.value)) location.hash = link(e.target.value.trim()) }
-onhashchange = go
-fetch("/api/remotes").then(r => r.json()).then(r => {
-  $("host").innerHTML = r.map(h => `<option value="${esc(h)}">${esc(h.split("@").pop().split(".")[0])}</option>`).join("")
-  r.length ? go() : $("list").innerHTML = '<p class=note>No remote machines yet. Add "remotes": ["user@host"] to data/config.json.</p>'
+onhashchange = () => {
+  if (location.hash == here) return
+  if (dirty && !confirm("Discard your changes?")) return history.pushState(null, "", here || "#")
+  dirty = false; go()
+}
+async function hosts() {
+  const r = await (await fetch("/api/remotes")).json(), was = $("host").value
+  $("host").innerHTML = r.map(h => `<option value="${esc(h.host)}">${esc(h.label)}</option>`).join("") + '<option value="">Add computer…</option>'
+  if (was) $("host").value = was
+  return r.length
+}
+hosts().then(n => {
+  if (n) go()
+  else { $("list").innerHTML = "<p class=note>No remote computers yet. <button>Add computer…</button></p>"; $("list").querySelector("button").onclick = addHost }
+  follow()
 })
 </script>"""
 
@@ -4485,8 +5135,12 @@ if __name__ == "__main__":
         # the app quits us with SIGTERM: unmute first if a recording was going
         signal.signal(signal.SIGTERM, lambda *_: (mute_for_dictation(False), os._exit(0)))
     dictation_sync()
+    shutil.rmtree(STAGE, ignore_errors=True)  # downloads cut off by quitting
+    hooks = ThreadingHTTPServer(("127.0.0.1", 0), Hooks)
+    threading.Thread(target=hooks.serve_forever, daemon=True).start()
+    hooks_port = hooks.server_port
     for target in config().get("remotes", []):
-        threading.Thread(target=tunnel, args=(target,), daemon=True).start()
+        threading.Thread(target=tunnel, args=(target, hooks_port), daemon=True).start()
     print(f"Survey Corps on {ORIGIN}  (data in {DATA}, Finder fallback inbox: {INBOX})")
     if "--no-browser" not in sys.argv:  # the Mac app passes this and shows its own window
         subprocess.run(["open", "-a", "Safari", ORIGIN])  # Chromium browsers drop Outlook drags

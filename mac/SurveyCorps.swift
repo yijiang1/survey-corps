@@ -69,6 +69,7 @@ func textPrompt(_ title: String, info: String = "", text: String = "", placehold
 
 class DropWebView: WKWebView {
     var library = false  // Library window: Finder drops add the paths themselves, not the files' contents
+    var remoteFiles = false  // Levi window: Finder drops upload to the folder open in Remote Files
     static let promiseTypes = NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) }
 
     override init(frame: NSRect, configuration: WKWebViewConfiguration) {
@@ -81,6 +82,10 @@ class DropWebView: WKWebView {
         let types = s.draggingPasteboard.types ?? []
         return types.contains(.fileURL) || types.contains(where: Self.promiseTypes.contains) || (library && types.contains(.URL))
     }
+    func uploadPaths(_ urls: [URL]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: urls.map(\.path)), let json = String(data: data, encoding: .utf8) else { return }
+        evaluateJavaScript("typeof upload == 'function' && upload(\(json))")
+    }
     // super still runs so the page shows its drop highlight
     override func draggingEntered(_ s: NSDraggingInfo) -> NSDragOperation {
         let op = super.draggingEntered(s); return isFile(s) ? .copy : op
@@ -91,6 +96,10 @@ class DropWebView: WKWebView {
     override func performDragOperation(_ s: NSDraggingInfo) -> Bool {
         guard isFile(s) else { return super.performDragOperation(s) }
         let pb = s.draggingPasteboard
+        if remoteFiles {
+            uploadPaths((pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? [])
+            return true
+        }
         if library {
             let urls = pb.readObjects(forClasses: [NSURL.self]) as? [URL] ?? []  // files, or links dragged from a browser
             post("api/library/add", ["paths": urls.map { $0.isFileURL ? $0.path : $0.absoluteString }]) { data, _ in
@@ -757,7 +766,7 @@ class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, 
     var pets: [String: (panel: NSPanel, view: PetView, window: NSWindow?)] = [:]  // "task", "scout", "library", "levi"
     var bubbles: [String: Bubble] = [:], lastBubble = 0
     var routines: [[String: String]] = [], agents: [[String: Any]] = []
-    var feedWeb: WKWebView!, libWeb: DropWebView!, settingsWeb: WKWebView!, leviWeb: WKWebView!, sketchWeb: WKWebView!
+    var feedWeb: WKWebView!, libWeb: DropWebView!, settingsWeb: WKWebView!, leviWeb: DropWebView!, sketchWeb: WKWebView!
     let server = Process()
 
     @objc func openSettings() {  // Survey Corps > Settings… (⌘,): its own window, like any Mac app
@@ -857,7 +866,10 @@ class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, 
         libWeb.load(URLRequest(url: libURL))
 
         // Levi window: starts hidden, shown by Levi; session links (claude://, codex://, vscode://) open via createWebViewWith
-        leviWeb = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        let leviConfig = WKWebViewConfiguration()
+        leviConfig.userContentController.add(self, name: "upload")  // Remote Files' "Upload…" button
+        leviWeb = DropWebView(frame: .zero, configuration: leviConfig)
+        leviWeb.remoteFiles = true
         leviWeb.navigationDelegate = self
         leviWeb.uiDelegate = self
         leviWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 640),
@@ -1201,6 +1213,10 @@ class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, 
         if m.name == "sketch" { return openSketch() }
         let p = NSOpenPanel()
         p.canChooseFiles = true; p.canChooseDirectories = true; p.allowsMultipleSelection = true; p.canCreateDirectories = true
+        if m.name == "upload" {
+            p.prompt = "Upload"; p.message = "Pick files or folders to upload (⌘-click for several)."
+            return p.beginSheetModal(for: leviWindow) { r in if r == .OK { self.leviWeb.uploadPaths(p.urls) } }
+        }
         p.prompt = "Choose"; p.message = "Pick projects, files or docs (⌘-click for several). New Folder starts a new project."
         p.beginSheetModal(for: libWindow) { r in
             guard r == .OK, let data = try? JSONSerialization.data(withJSONObject: p.urls.map(\.path)),

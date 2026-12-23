@@ -504,8 +504,10 @@ assert calls[-2:] == [["pkill", "-f", app.gateway_login("gw")], ["ssh", "-O", "e
 # background ssh (remote_scan, tunnel) skips a host that jumps through the gateway while it's not logged in
 route = {}
 app.subprocess.run = lambda cmd, **kw: type("R", (), {"returncode": 1, "stdout": route.get(cmd[-1], "")})()
-route.update(a="user x\nproxyjump gw\n", b="proxyjump me@gw:22\n", c="proxyjump other,gw\n", d="proxyjump gwx\n", e="")
-for t, skip in (("a", True), ("b", True), ("c", True), ("d", False), ("e", False)):
+route.update(a="user x\nproxyjump gw\n", b="proxyjump me@gw:22\n", c="proxyjump other,gw\n", d="proxyjump gwx\n", e="",
+             f="proxyjump a\n", g="proxyjump me@f:22,e\n", h="proxyjump e\n", i="proxyjump i\n")
+route["me@f"] = route["f"]
+for t, skip in (("a", True), ("b", True), ("c", True), ("d", False), ("e", False), ("f", True), ("g", True), ("h", False), ("i", False)):
     app.gateway_seen = (0.0, "off")
     assert app.gateway_needed(t) is skip, t
 app.gateway_seen = (app.time.time(), "on")
@@ -595,4 +597,136 @@ for host, need in (("-oProxyCommand=x", False), ("me@a.x", True)):  # only confi
     except ValueError:
         pass
 app.subprocess.run, app.config, app.gateway_needed = _run, _cfg, _need
+print("ok")
+
+# Remote files: sorting, edits, file operations and transfers, with "ssh host cmd" run as "sh -c cmd" here
+_ssh, _home, _dl, _stage = app.remote_ssh, os.environ["HOME"], app.DOWNLOADS, app.STAGE
+app.remote_ssh = lambda t: ["/bin/sh", "-c"]
+T = Path(tempfile.mkdtemp()).resolve()
+os.environ["HOME"] = str(T / "home")  # the Trash goes here, not to the real one
+app.DOWNLOADS, app.STAGE = T / "dl", T / "stage"
+far, mac = T / "far", T / "mac"
+for x in (T / "home", far, mac, app.DOWNLOADS):
+    x.mkdir()
+for i, (n, size) in enumerate({"s10.h5": 5, "s2.h5": 9, "a.txt": 1, "B.csv": 7}.items()):
+    (far / n).write_bytes(b"x" * size); os.utime(far / n, (1000 + i, 1000 + i))
+(far / "zdir").mkdir(); os.utime(far / "zdir", (5000, 5000))
+names = lambda **o: [x["name"] for x in app.remote_view("h", str(far), **o)["items"]]
+assert names() == ["zdir", "a.txt", "B.csv", "s2.h5", "s10.h5"]  # numbers in order, folders first
+assert names(desc=True, folders=False) == ["zdir", "s10.h5", "s2.h5", "B.csv", "a.txt"]
+assert names(sort="mtime", desc=True, folders=False)[:2] == ["zdir", "B.csv"] and names(sort="size", desc=True)[:3] == ["zdir", "s2.h5", "B.csv"]
+assert names(sort="type") == ["zdir", "B.csv", "s2.h5", "s10.h5", "a.txt"]
+op = lambda op, path, **kw: app.files_post({"op": op, "host": "h", "path": str(path), **kw})
+# save: exact bytes, mode and links kept; refuses when the file changed meanwhile
+f = far / "run.sh"
+f.write_bytes("é\r\ntwo\r\n".encode()); f.chmod(0o750); (far / "ln").symlink_to(f)
+v = app.remote_view("h", str(far / "ln"))
+assert v["edit"] and v["crlf"]
+r = op("save", far / "ln", text="é\nthree\n", mtime=v["mtime"], crlf=True)
+assert f.read_bytes() == "é\r\nthree\r\n".encode() and f.stat().st_mode & 0o777 == 0o750 and (far / "ln").is_symlink(), r
+assert op("save", f, text="old", mtime=v["mtime"] - 5)["changed"] and b"three" in f.read_bytes()
+assert "error" not in op("save", f, text="mine", mtime=None) and f.read_text() == "mine"
+f.chmod(0o440)
+assert "read-only" in op("save", f, text="no", mtime=None)["error"] and f.read_text() == "mine"
+for name, data in (("latin", b"caf\xe9"), ("mixed", b"a\r\nb\n"), ("mac", b"a\rb"), ("big", b"x" * (app.TEXT_MAX + 1))):
+    (far / name).write_bytes(data)
+    assert not app.remote_view("h", str(far / name))["edit"], name  # a save would change or cut what wasn't edited
+    (far / name).unlink()
+# new, rename and move never overwrite; delete goes to the Trash
+assert op("mkdir", far / "new dir") == {"path": str(far / "new dir")} and op("mkdir", far / "new dir")["error"] and op("new", far / "a.txt")["error"]
+assert op("rename", far / "a.txt", to=str(far / "B.csv"))["error"] and (far / "B.csv").stat().st_size == 7
+assert op("rename", far / "a.txt", to=str(far / "new dir") + "/")["path"] == str(far / "new dir/a.txt")
+(far / "a.txt").write_text("second")
+assert "error" not in op("trash", "", paths=[str(far / "new dir/a.txt"), str(far / "a.txt")])
+bin_ = T / "home/.local/share/Trash"
+assert sorted(x.name for x in (bin_ / "files").iterdir()) == ["a.txt", "a.txt.2"] and "Path=" + str(far / "a.txt") in (bin_ / "info/a.txt.2.trashinfo").read_text()
+for bad in ("/", str(T), str(T / "home")):
+    assert "home folder" in op("trash", "", paths=[bad])["error"], bad
+# transfers both ways: folders, odd names, nothing overwritten, nothing left behind
+def settle():
+    for _ in range(300):
+        if all(j["state"] not in ("waiting", "running") for j in app.jobs.values()):
+            return list(app.jobs.values())[-1]
+        _t.sleep(0.05)
+    assert False, app.jobs
+odd = "it's \"é\" $x.txt"
+(far / "zdir/sub").mkdir(); (far / "zdir/sub" / odd).write_text("deep"); (far / "-n").write_text("dash"); (app.DOWNLOADS / "-n").write_text("mine")
+app.files_post({"op": "download", "host": "h", "paths": [str(far / "zdir"), str(far / "-n")]})
+j = settle()
+assert j["state"] == "done" and not j["note"], j
+assert (app.DOWNLOADS / "zdir/sub" / odd).read_text() == "deep" and (app.DOWNLOADS / "-n").read_text() == "mine" and (app.DOWNLOADS / "-n 2").read_text() == "dash"
+blob = os.urandom(3_000_000)
+(mac / "@p").mkdir(); (mac / "@p" / odd).write_bytes(blob); (mac / "B.csv").write_text("new")
+app.files_post({"op": "upload", "host": "h", "folder": str(far), "paths": [str(mac / "@p"), str(mac / "B.csv")]})
+j = settle()
+assert j["state"] == "done" and (far / "@p" / odd).read_bytes() == blob and (far / "B 2.csv").read_text() == "new" and (far / "B.csv").stat().st_size == 7, j
+app.files_post({"op": "download", "host": "h", "paths": [str(far / "nope")]})
+assert settle()["state"] == "failed"
+app.files_post({"op": "upload", "host": "h", "folder": str(far / "nope"), "paths": [str(mac / "B.csv")]})
+j = settle()
+assert (j["state"], j["error"]) == ("failed", "No such file or directory"), j
+# a cut-short or cancelled upload leaves nothing on the host
+_pump = app.pump
+def cut(job, src, dst):
+    dst.stdin.write(src.stdout.read(1_000_000)); src.kill(); return False
+app.pump = cut
+app.files_post({"op": "upload", "host": "h", "folder": str(far), "paths": [str(mac / "@p")]})
+assert settle()["state"] == "failed"
+def stop(job, src, dst):
+    app.cancel_job(job["id"]); return _pump(job, src, dst)
+app.pump = stop
+for kind, where, p in (("upload", str(far), mac / "@p"), ("download", "", far / "@p")):
+    app.files_post({"op": kind, "host": "h", "folder": where, "paths": [str(p)]})
+    assert settle()["state"] == "cancelled"
+app.pump = _pump
+_t.sleep(0.5)
+assert not (far / "@p 2").exists() and not (app.DOWNLOADS / "@p").exists() and not [x for x in far.iterdir() if x.name.startswith(".survey")] and not list(app.STAGE.iterdir())
+# remote hosts' tunnel reaches the hook address only, not the files, tasks or emails
+hk = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Hooks)
+app.threading.Thread(target=hk.serve_forever, daemon=True).start()
+def ask(method, path):
+    c = http.client.HTTPConnection("127.0.0.1", hk.server_port)
+    c.request(method, path, b"[]" if method == "POST" else None)
+    return c.getresponse().status
+assert [ask("GET", "/api/todos"), ask("GET", "/files"), ask("POST", "/api/files"), ask("POST", "/api/settings"), ask("POST", "/api/agent?tool=cc")] == [404, 404, 404, 404, 400]
+hk.shutdown()
+app.remote_ssh, os.environ["HOME"], app.DOWNLOADS, app.STAGE = _ssh, _home, _dl, _stage
+app.jobs.clear()
+print("ok")
+
+# adding a computer: checked before it is saved, other settings kept; two accounts on one computer are told apart
+_run, _cfg, _conf, app.CONFIG = app.subprocess.run, app.config, app.CONFIG, Path(tempfile.mkdtemp()) / "config.json"
+app.config = lambda: json.loads(app.CONFIG.read_text())
+app.CONFIG.write_text('{"remotes": ["me@gpu1.lab.gov"], "argo_user": "x"}')
+ran, res = [], {"returncode": 0, "stdout": "/usr/bin/tar\n", "stderr": ""}
+app.subprocess.run = lambda cmd, **kw: ran.append(cmd) or type("R", (), dict(res))()
+def add(t):
+    try:
+        return app.files_post({"op": "add", "host": "", "target": t}).get("error")
+    except ValueError as e:
+        return str(e)
+for bad in ("gpu1", "-oProxyCommand=x@y", "-x@y", "me@-y", "a@b c", "a@b;c", "", "me@gpu1.lab.gov"):
+    assert add(bad) and not ran, bad  # nothing runs
+assert app.host_label("me@gpu1.lab.gov") == "gpu1"
+for code, err, hint in ((255, "Permission denied (publickey).", "without a password"), (255, "Host key verification failed.", "without a password"),
+                        (255, "Could not resolve hostname", "Check the name"),
+                        (255, "@ REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.", "reinstalled"), (127, "python3: not found", "needs python3")):
+    res.update(returncode=code, stderr=err)
+    assert hint in add("you@gpu1.lab.gov"), err
+assert app.config()["remotes"] == ["me@gpu1.lab.gov"]
+_osa, terminal, app.osa = app.osa, [], lambda s: terminal.append(s)
+for bad in ("a@b;c", "a@b c", "-x@y", 'a@b"', "a@$(x)", ""):  # it goes into a shell
+    try:
+        app.files_post({"op": "setup", "target": bad})
+        assert False, bad
+    except ValueError:
+        pass
+assert not terminal
+app.files_post({"op": "setup", "target": "you@gpu1.lab.gov"})
+assert len(terminal) == 1 and 'do script "ssh-copy-id you@gpu1.lab.gov && ' in terminal[0]
+app.osa = _osa
+res.update(returncode=0, stderr="welcome")
+assert add(" you@gpu1.lab.gov ") is None and app.config() == {"remotes": ["me@gpu1.lab.gov", "you@gpu1.lab.gov"], "argo_user": "x"}
+assert [app.host_label(t) for t in ("me@gpu1.lab.gov", "you@gpu1.lab.gov", "me@b.x")] == ["me@gpu1", "you@gpu1", "b"]
+app.subprocess.run, app.config, app.CONFIG = _run, _cfg, _conf
 print("ok")
