@@ -573,7 +573,20 @@ assert app.remote_view("me@a.x", str(d / "it's \"é\".txt"))["text"] == "hi\nthe
 assert app.remote_view("me@a.x", str(d / "x.bin"))["kind"] == "binary" and app.remote_view("me@a.x", str(d / "p.png"))["kind"] == "image"
 assert app.remote_file("me@a.x", str(d / "p.png"), 99)[1] == b"\x89PNG\n\0"  # bytes intact, newline included
 assert app.remote_view("me@a.x", str(d / "nope"))["error"] and app.remote_view("me@a.x", str(d / "pipe"))["error"]  # and no hang
-assert ".html" not in app.PREVIEW and ".svg" not in app.PREVIEW  # would run scripts with this app's origin
+v = app.remote_view("me@a.x", str(d / "page.html"))
+assert (v["kind"], v["text"]) == ("html", "<script>") and ".svg" not in app.PREVIEW, v
+# remote HTML is always served sandboxed, even opened outside the page's frame: its scripts must not get this app's origin
+import http.client
+srv = app.ThreadingHTTPServer(("127.0.0.1", 0), app.H)
+app.threading.Thread(target=srv.serve_forever, daemon=True).start()
+app.H.log_message = lambda *a: None
+def raw(name):
+    c = http.client.HTTPConnection("127.0.0.1", srv.server_port)
+    c.request("GET", "/api/files/raw?" + app.urllib.parse.urlencode({"host": "me@a.x", "path": str(d / name)}), headers={"Host": app.urlparse(app.ORIGIN).netloc})
+    r = c.getresponse()
+    return r.status, r.getheader("Content-Security-Policy"), r.read()
+assert raw("page.html") == (200, "sandbox allow-scripts", b"<script>") and raw("p.png") == (200, None, b"\x89PNG\n\0") and raw("x.bin")[0] == 404
+srv.shutdown()
 for host, need in (("-oProxyCommand=x", False), ("me@a.x", True)):  # only configured hosts; never past a gateway that needs a login
     app.gateway_needed = lambda t: need
     try:

@@ -952,7 +952,10 @@ except OSError as e:
     out["error"] = e.strerror or str(e)
 sys.stdout.buffer.write(json.dumps(out).encode() + b"\\n" + data)
 """
-PREVIEW = {**IMAGE, ".pdf": "application/pdf"}  # shown as they are; never add html or svg: they'd run scripts as this app
+HTML = "text/html; charset=utf-8"
+PREVIEW = {**IMAGE, ".pdf": "application/pdf", ".html": HTML, ".htm": HTML}  # shown as they are
+# HTML runs its scripts, but as a site of its own: it can't read or change anything in this app. Also needed for svg if added
+SANDBOX = {"Content-Security-Policy": "sandbox allow-scripts"}
 TEXT_MAX, RAW_MAX = 512 * 1024, 50 * 1024 * 1024
 
 
@@ -978,12 +981,12 @@ def remote_file(target, path, limit=0):
 
 
 def remote_view(target, path):
-    """What the Files page shows for a path: remote_file()'s info, plus "kind" (image, pdf, text, binary) and "text"."""
+    """What the Files page shows for a path: remote_file()'s info, plus "kind" (image, pdf, html, text, binary) and "text"."""
     ctype = PREVIEW.get(os.path.splitext(path)[1].lower())
-    info, data = remote_file(target, path, 0 if ctype else TEXT_MAX)
+    info, data = remote_file(target, path, 0 if ctype and ctype != HTML else TEXT_MAX)
     if "size" in info:
-        info["kind"] = "pdf" if ctype == "application/pdf" else "image" if ctype else "binary" if b"\0" in data else "text"
-        if info["kind"] == "text":
+        info["kind"] = "pdf" if ctype == "application/pdf" else "html" if ctype == HTML else "image" if ctype else "binary" if b"\0" in data else "text"
+        if info["kind"] in ("text", "html"):
             info["text"] = data.decode("utf-8", "replace")
         info["cut"] = info["size"] > (RAW_MAX if ctype else TEXT_MAX)
     return info
@@ -2261,8 +2264,10 @@ def pets(after=0):
 
 
 class H(BaseHTTPRequestHandler):
-    def reply(self, code, body=b"{}", ctype="application/json"):
+    def reply(self, code, body=b"{}", ctype="application/json", headers={}):
         self.send_response(code)
+        for k, v in headers.items():
+            self.send_header(k, v)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -2307,7 +2312,7 @@ class H(BaseHTTPRequestHandler):
             self.reply(200, FILES_PAGE.encode(), "text/html; charset=utf-8")
         elif self.path == "/api/remotes":
             self.reply(200, json.dumps(config().get("remotes", [])).encode())
-        elif urlparse(self.path).path in ("/api/files", "/api/files/raw"):  # ?host=user@host&path=/...; raw: an image or PDF
+        elif urlparse(self.path).path in ("/api/files", "/api/files/raw"):  # ?host=user@host&path=/...; raw: an image, PDF or HTML
             if self.headers.get("Host") != urlparse(ORIGIN).netloc:  # a website whose DNS points here, or a remote's tunnel
                 return self.reply(403)
             u = urlparse(self.path)
@@ -2318,7 +2323,7 @@ class H(BaseHTTPRequestHandler):
                     return self.reply(200, json.dumps(remote_view(host, path)).encode())
                 ctype = PREVIEW.get(os.path.splitext(path)[1].lower())
                 info, data = remote_file(host, path, RAW_MAX) if ctype else ({}, b"")
-                self.reply(200, data, ctype) if "size" in info and "error" not in info else self.reply(404)
+                self.reply(200, data, ctype, SANDBOX if ctype == HTML else {}) if "size" in info and "error" not in info else self.reply(404)
             except ValueError as e:
                 self.reply(502, json.dumps({"error": str(e)}).encode())
         elif self.path == "/api/agents":
@@ -3774,9 +3779,17 @@ async function go() {
   $("code").hidden = false
   if (d.items) { cur = d; return render() }
   const raw = esc("/api/files/raw?" + args(d.path)), big = d.cut && d.kind != "text" && d.kind != "binary"
-  $("list").innerHTML = `<p class=note>${size(d.size)} · ${when(d.mtime)}${d.cut && d.kind == "text" ? " · showing the first 512 KB" : ""}</p>` +
+  const src = d.kind == "html" && !big, part = d.size > 512 * 1024 ? " · showing the first 512 KB" : ""
+  $("list").innerHTML = `<p class=note>${size(d.size)} · ${when(d.mtime)}${d.kind == "text" ? part : ""}${src ? " · <a href=# id=src>Show source</a>" : ""}</p>` +
     (big ? "<p class=note>Too big to preview (over 50 MB).</p>" : d.kind == "text" ? `<pre>${esc(d.text)}</pre>` : d.kind == "image" ? `<img src="${raw}" alt="">`
-    : d.kind == "pdf" ? `<iframe src="${raw}" title=PDF></iframe>` : "<p class=note>Binary file: no preview.</p>")
+    : d.kind == "pdf" ? `<iframe src="${raw}" title=PDF></iframe>` : src ? `<iframe src="${raw}" sandbox=allow-scripts title=Page></iframe><pre hidden>${esc(d.text)}</pre>`
+    : "<p class=note>Binary file: no preview.</p>")
+  if (src) $("src").onclick = e => {
+    e.preventDefault()
+    const pre = $("list").querySelector("pre"), page = $("list").querySelector("iframe")
+    page.hidden = pre.hidden; pre.hidden = !pre.hidden
+    e.target.textContent = pre.hidden ? "Show source" : "Show page" + part
+  }
 }
 $("host").onchange = () => { location.hash = link("") }
 $("q").oninput = $("sort").onchange = $("dots").onchange = render
